@@ -917,8 +917,15 @@ function Invoke-GatecraftOmniRouteCatalogProbe {
         if ($ids.Count -eq 0) {
             return New-GatecraftOmniRouteResult @{ ProbeState = 'invalid'; ReasonCode = 'catalog-empty'; ModelIds = @(); HttpStatus = 200 }
         }
-        if ($ids.Count -ne @($ids | Sort-Object -Unique).Count) { throw 'catalog-models' }
-        return New-GatecraftOmniRouteResult @{ ProbeState = 'ready'; ReasonCode = 'catalog-valid'; ModelIds = @($ids); HttpStatus = 200 }
+        # A repeated ID is a real gateway aggregating two provider routes onto one model, not a
+        # corrupt catalog: OmniRoute 3.8.48 ships duplicates in its own stock catalog (99 entries,
+        # 97 unique). Rejecting the whole response for that reported a working gateway as `broken`,
+        # so `start` never reached ready and reaped a gateway the user was actively using (lived).
+        # Deduplicate in first-seen order instead; an unusable catalog is already `catalog-empty`.
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $uniqueIds = [Collections.Generic.List[string]]::new()
+        foreach ($id in $ids) { if ($seen.Add($id)) { $uniqueIds.Add($id) } }
+        return New-GatecraftOmniRouteResult @{ ProbeState = 'ready'; ReasonCode = 'catalog-valid'; ModelIds = @($uniqueIds); HttpStatus = 200 }
     } catch [System.Net.Http.HttpRequestException], [System.Net.WebException], [System.Threading.Tasks.TaskCanceledException] {
         # A responding endpoint that rejects the caller is also not a transport
         # failure: it means the instance is up but this caller has no usable key.

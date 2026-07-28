@@ -308,8 +308,12 @@ server.listen(port, host);
     $validCatalog = Test-GatecraftOmniRouteEndpoint -Request { param($Uri, $Timeout) [pscustomobject]@{ data = @([pscustomobject]@{ id = 'auto/cheap' }, [pscustomobject]@{ id = 'auto/fast' }) } }
     Assert-Equal $validCatalog.ProbeState 'ready' 'A valid injected model catalog must be ready.'
     Assert-Equal $validCatalog.ModelIds.Count 2 'All model IDs must be returned.'
-    $duplicateCatalog = Test-GatecraftOmniRouteEndpoint -Request { param($Uri, $Timeout) [pscustomobject]@{ data = @([pscustomobject]@{ id = 'same' }, [pscustomobject]@{ id = 'same' }) } }
-    Assert-Equal $duplicateCatalog.ProbeState 'invalid' 'Duplicate model IDs must invalidate the catalog.'
+    $duplicateCatalog = Test-GatecraftOmniRouteEndpoint -Request { param($Uri, $Timeout) [pscustomobject]@{ data = @([pscustomobject]@{ id = 'first' }, [pscustomobject]@{ id = 'same' }, [pscustomobject]@{ id = 'same' }) } }
+    Assert-Equal $duplicateCatalog.ProbeState 'ready' 'A repeated model ID is a gateway aggregating two provider routes, not a corrupt catalog, and must stay ready.'
+    Assert-Equal $duplicateCatalog.ModelIds.Count 2 'Duplicate model IDs must be collapsed rather than counted twice.'
+    Assert-Equal $duplicateCatalog.ModelIds[0] 'first' 'Deduplication must preserve first-seen order.'
+    $onlyDuplicatesCatalog = Test-GatecraftOmniRouteEndpoint -Request { param($Uri, $Timeout) [pscustomobject]@{ data = @([pscustomobject]@{ id = 'same' }, [pscustomobject]@{ id = 'same' }) } }
+    Assert-Equal $onlyDuplicatesCatalog.ModelIds.Count 1 'A catalog whose every entry repeats one ID still offers exactly one usable model.'
     $unreachable = Test-GatecraftOmniRouteEndpoint -Request { param($Uri, $Timeout) throw [System.Net.Http.HttpRequestException]::new('offline') }
     Assert-Equal $unreachable.ProbeState 'unreachable' 'Transport failures must remain distinct from invalid catalogs.'
 
