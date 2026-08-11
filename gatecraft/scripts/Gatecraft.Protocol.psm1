@@ -1867,6 +1867,7 @@ function Resolve-GatecraftRetrySequence {
 Export-ModuleMember -Function @(
     'Protect-GatecraftText',
     'ConvertFrom-GatecraftReceiptLine',
+    'Get-GatecraftField',
     'Test-GatecraftIso8601',
     'Test-GatecraftRecoveryRecord',
     'ConvertTo-GatecraftRecoveryProjection',

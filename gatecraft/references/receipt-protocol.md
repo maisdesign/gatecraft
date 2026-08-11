@@ -149,7 +149,7 @@ Keep `REVIEW_INCONCLUSIVE` permanently non-admissible for that supplied chain. S
 
 ## Decide the final pass
 
-Require every row in this table to pass before returning `Decision=pass`:
+Require every row in this table to pass before returning `Decision=pass`. When a bead history contains multiple `VERIFY_PHASE phase=baseline` receipts representing retries, the orchestrator (e.g., `check-close`) first isolates the selected attempt by slicing the receipts from the chosen baseline (defaulting to the latest) up to the next baseline or EOF. Attempt boundaries must be identified exclusively using the structured parser (requiring `Type=VERIFY_PHASE` and `phase=baseline`), ignoring substrings inside quoted values. Any unresolved or malformed blocks inside that slice remain and fail the evaluation.
 
 | Condition | Fail-closed result |
 |---|---|

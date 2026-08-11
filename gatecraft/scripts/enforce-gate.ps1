@@ -36,7 +36,12 @@ strictly worse.
 check-close requires the full verification/v2 chain (baseline, integration/
 premerge, optional review, postmerge VERIFIED) to validate with zero issues,
 reusing Test-GatecraftVerificationChain from Gatecraft.Protocol.psm1 rather
-than reimplementing its grammar/ordering rules.
+than reimplementing its grammar/ordering rules. When a bead contains multiple
+retry attempts (multiple baselines), check-close selects the last attempt by
+default to evaluate. --baseline-id <id> can be provided to assert the exact
+receipt_id of the last baseline; if provided and it does not match the actual
+last baseline, the check fails closed. Unresolved or malformed blocks from the
+selected attempt still block closure, preventing omission of unresolved blocks.
 
 check-push requires an explicit push-policy file at
 <repository-root>/.beads/gatecraft-push-policy.json (protocol
@@ -161,7 +166,13 @@ function Get-BeadReceiptLines {
     try { $comments = $json | ConvertFrom-Json }
     catch { return [pscustomobject]@{ Ok = $false; Code = 'verification-bead-unreadable'; Detail = "'bd comments $BeadId --json' output is not valid JSON."; Value = @() } }
     $lines = [Collections.Generic.List[string]]::new()
-    foreach ($comment in @($comments)) {
+
+    $sortedComments = @($comments) | Sort-Object -Property @(
+        @{ Expression = 'created_at'; Ascending = $true },
+        @{ Expression = 'id'; Ascending = $true }
+    )
+
+    foreach ($comment in $sortedComments) {
         if ($null -eq $comment.text) { continue }
         foreach ($rawLine in ([string]$comment.text -split "`n")) {
             $trimmed = $rawLine.TrimEnd("`r")
@@ -255,17 +266,45 @@ function Invoke-CheckMerge {
 }
 
 function Invoke-CheckClose {
-    param([string] $RepositoryRoot, [string] $BeadId, [string] $ReceiptFile)
+    param([string] $RepositoryRoot, [string] $BeadId, [string] $ReceiptFile, [string] $BaselineId)
 
     if (-not $BeadId -and -not $ReceiptFile) { return [pscustomobject]@{ Ok = $false; Code = 'argument-bead-id-or-receipt-file-required' } }
 
     $linesResult = Get-ReceiptLinesForCheck -BeadId $BeadId -ReceiptFile $ReceiptFile -RepositoryRoot $RepositoryRoot
     if (-not $linesResult.Ok) { return $linesResult }
 
+    $baselines = [Collections.Generic.List[object]]::new()
+    for ($i = 0; $i -lt $linesResult.Value.Count; $i++) {
+        $line = $linesResult.Value[$i]
+        $parsed = ConvertFrom-GatecraftReceiptLine -Line $line
+        if ($parsed.IsValid -and $parsed.Type -ceq 'VERIFY_PHASE' -and (Get-GatecraftField -Receipt $parsed -Name 'phase') -ceq 'baseline') {
+            $baselines.Add([pscustomobject]@{
+                Index = $i
+                Id = Get-GatecraftField -Receipt $parsed -Name 'receipt_id'
+            })
+        }
+    }
+
+    $selectedLines = $linesResult.Value
+    if ($baselines.Count -gt 0) {
+        $lastBaseline = $baselines[$baselines.Count - 1]
+
+        if ($BaselineId -and $lastBaseline.Id -cne $BaselineId) {
+            return [pscustomobject]@{ Ok = $false; Code = 'verification-baseline-id-mismatch'; Detail = "The requested --baseline-id '$BaselineId' does not match the actual last baseline '$($lastBaseline.Id)'. Selection of an older baseline is not permitted when a newer one exists." }
+        }
+
+        $startIndex = $lastBaseline.Index
+        $endIndex = $linesResult.Value.Count - 1
+        $selectedLines = $linesResult.Value[$startIndex..$endIndex]
+    }
+    elseif ($BaselineId) {
+        return [pscustomobject]@{ Ok = $false; Code = 'verification-baseline-id-mismatch'; Detail = "The requested --baseline-id '$BaselineId' was not found because no baselines exist." }
+    }
+
     # Test-GatecraftVerificationChain returns one summary object (.Decision/.Reasons/
     # .Errors/.Receipts), not a bare list of issues -- reuse its own pass/block
     # decision rather than re-deriving it from a miscounted wrapper.
-    $chain = Test-GatecraftVerificationChain -Receipt $linesResult.Value
+    $chain = Test-GatecraftVerificationChain -Receipt $selectedLines
     if ($chain.Decision -cne 'pass') {
         $codes = @($chain.Reasons) -join ', '
         return [pscustomobject]@{ Ok = $false; Code = 'verification-chain-invalid'; Detail = "Chain validation found $(@($chain.Errors).Count) issue(s): $codes" }
@@ -313,7 +352,7 @@ function Read-EnforceGateArguments {
 
     $allowedByCommand = @{
         'check-merge' = @('--repository-root', '--bead-id', '--receipt-file', '--low-risk-no-review-required', '--artifact-sha')
-        'check-close' = @('--repository-root', '--bead-id', '--receipt-file')
+        'check-close' = @('--repository-root', '--bead-id', '--receipt-file', '--baseline-id')
         'check-push' = @('--repository-root', '--target')
     }
     $allowed = $allowedByCommand[$command]
@@ -346,7 +385,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                 -LowRiskNoReviewRequired:($parsed.Values.ContainsKey('--low-risk-no-review-required')) -ArtifactSha $parsed.Values['--artifact-sha']
         }
         'check-close' {
-            Invoke-CheckClose -RepositoryRoot $repositoryRoot -BeadId $parsed.Values['--bead-id'] -ReceiptFile $parsed.Values['--receipt-file']
+            Invoke-CheckClose -RepositoryRoot $repositoryRoot -BeadId $parsed.Values['--bead-id'] -ReceiptFile $parsed.Values['--receipt-file'] -BaselineId $parsed.Values['--baseline-id']
         }
         'check-push' {
             Invoke-CheckPush -RepositoryRoot $repositoryRoot -Target $parsed.Values['--target']

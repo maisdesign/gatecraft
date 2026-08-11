@@ -224,6 +224,41 @@ $closeIncomplete = Invoke-CheckClose -RepositoryRoot $heldRepo -ReceiptFile $inc
 Assert-True (-not $closeIncomplete.Ok) 'check-close must fail without a postmerge VERIFIED line.'
 Assert-Equal $closeIncomplete.Code 'verification-chain-invalid' 'Incomplete chain must report verification-chain-invalid.'
 
+# --- Invoke-CheckClose: retry chain (multiple baselines), the second is a valid chain ---
+$failedBaselineLine = "VERIFY_PHASE protocol=verification/v2 receipt_id=baseline-fail phase=baseline verified_by=v verified_at=2026-07-15T09:00:00Z artifact_sha=$artifact gate=`"g`" exit=0 result=observed required=`"gate-check`" evidence=`"gate-check`""
+$failedIntegrationLine = "VERIFY_PHASE protocol=verification/v2 receipt_id=integration-fail phase=integration/premerge verified_by=v verified_at=2026-07-15T09:05:00Z artifact_sha=$artifact baseline_ref=baseline-fail gate=`"g`" exit=1 result=fail required=`"gate-check`" evidence=`"gate-check`""
+$retryChainLines = @($failedBaselineLine, $failedIntegrationLine) + $validChainLines
+$retryChainFile = Write-ReceiptFile -Lines $retryChainLines
+$closeRetryOk = Invoke-CheckClose -RepositoryRoot $heldRepo -ReceiptFile $retryChainFile
+Assert-True $closeRetryOk.Ok "check-close must select the last attempt and pass on a valid retry chain. Detail=$($closeRetryOk.Detail)"
+
+# --- Invoke-CheckClose: explicit --baseline-id selection (cannot select older attempt) ---
+$closeRetryOlder = Invoke-CheckClose -RepositoryRoot $heldRepo -ReceiptFile $retryChainFile -BaselineId 'baseline-fail'
+Assert-True (-not $closeRetryOlder.Ok) 'check-close --baseline-id must fail if selecting an older baseline when a newer one exists.'
+Assert-Equal $closeRetryOlder.Code 'verification-baseline-id-mismatch' 'Selecting an older attempt must yield verification-baseline-id-mismatch.'
+
+# --- Invoke-CheckClose: explicitly selecting the latest attempt with --baseline-id works ---
+$closeRetryLatest = Invoke-CheckClose -RepositoryRoot $heldRepo -ReceiptFile $retryChainFile -BaselineId 'baseline-1'
+Assert-True $closeRetryLatest.Ok "check-close --baseline-id must pass when asserting the actual latest baseline. Detail=$($closeRetryLatest.Detail)"
+
+# --- Invoke-CheckClose: unresolved block in selected attempt (must not be omitted) ---
+$blockedReviewLine = "REVIEW_BLOCK protocol=verification/v2 receipt_id=review-blocked reviewer=r reviewed_at=2026-07-15T11:00:00Z source_id=s review_id=rv artifact_sha=$artifact"
+$retryChainWithBlock = @($failedBaselineLine, $failedIntegrationLine) + $validChainLines[0..1] + @($blockedReviewLine, $validChainLines[2], $validChainLines[3])
+$retryWithBlockFile = Write-ReceiptFile -Lines $retryChainWithBlock
+$closeRetryBlocked = Invoke-CheckClose -RepositoryRoot $heldRepo -ReceiptFile $retryWithBlockFile
+Assert-True (-not $closeRetryBlocked.Ok) 'check-close must not omit an unresolved REVIEW_BLOCK in the selected attempt.'
+Assert-Equal $closeRetryBlocked.Code 'verification-chain-invalid' 'Unresolved block inside the selected attempt must fail chain validation.'
+Assert-True ($closeRetryBlocked.Detail -match 'review\.block-unresolved') 'Must specifically report review.block-unresolved.'
+
+# --- Invoke-CheckClose: structured parser correctly handles reordered fields and quoted fake tokens ---
+$reorderedBaseline = "VERIFY_PHASE protocol=verification/v2 phase=baseline receipt_id=baseline-tricky required=`"gate-check`" verified_by=v verified_at=2026-07-15T12:00:00Z artifact_sha=$artifact gate=`"g receipt_id=bogus phase=baseline`" exit=0 result=observed evidence=`"gate-check`""
+$trickyIntegration = "VERIFY_PHASE protocol=verification/v2 phase=integration/premerge receipt_id=integration-tricky baseline_ref=baseline-tricky verified_by=v verified_at=2026-07-15T12:05:00Z artifact_sha=$artifact gate=`"g receipt_id=bogus phase=baseline`" exit=0 result=pass required=`"gate-check`" evidence=`"gate-check`""
+$trickyPostmerge = "VERIFIED protocol=verification/v2 phase=postmerge receipt_id=postmerge-tricky baseline_ref=baseline-tricky integration_ref=integration-tricky review_ref=review-1 verified_by=v verified_at=2026-07-15T12:10:00Z commit=$commit main=$main artifact_sha=$artifact gate=`"g receipt_id=bogus phase=baseline`" exit=0 result=pass required=`"gate-check`" evidence=`"gate-check`""
+$trickyChain = @($failedBaselineLine, $failedIntegrationLine, $reorderedBaseline, $trickyIntegration, $validChainLines[2], $trickyPostmerge)
+$trickyChainFile = Write-ReceiptFile -Lines $trickyChain
+$closeTricky = Invoke-CheckClose -RepositoryRoot $heldRepo -ReceiptFile $trickyChainFile -BaselineId 'baseline-tricky'
+Assert-True $closeTricky.Ok "check-close must correctly parse reordered fields and ignore quoted fake tokens. Detail=$($closeTricky.Detail)"
+
 # --- Invoke-CheckClose: --repository-root is actually threaded into the bd lookup, not ignored (review round 1 finding, codex/lavoro) ---
 $distinctRepoRoot = Join-Path $testRoot 'distinct-repo-root-marker'
 $closeWithBeadId = Invoke-CheckClose -RepositoryRoot $distinctRepoRoot -BeadId 'no-such-bead-id'
