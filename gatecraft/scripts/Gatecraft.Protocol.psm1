@@ -91,6 +91,44 @@ function Get-GatecraftReceiptSchema {
                 )
             }
         }
+        'ATTEST_OPEN' {
+            return [pscustomobject]@{
+                Required = @(
+                    'protocol', 'receipt_id', 'class', 'bead', 'opened_by',
+                    'opened_at', 'anchor_commit'
+                )
+                Allowed = @(
+                    'protocol', 'receipt_id', 'class', 'bead', 'opened_by',
+                    'opened_at', 'anchor_commit'
+                )
+            }
+        }
+        'ATTEST' {
+            return [pscustomobject]@{
+                Required = @(
+                    'protocol', 'receipt_id', 'class', 'open_ref', 'attested_by',
+                    'attested_at', 'base_commit', 'evidence_sha', 'check', 'exit',
+                    'result', 'required', 'evidence'
+                )
+                Allowed = @(
+                    'protocol', 'receipt_id', 'class', 'open_ref', 'attested_by',
+                    'attested_at', 'base_commit', 'evidence_sha', 'check', 'exit',
+                    'result', 'required', 'evidence'
+                )
+            }
+        }
+        'ATTEST_REPLAY' {
+            return [pscustomobject]@{
+                Required = @(
+                    'protocol', 'receipt_id', 'attest_ref', 'replayed_by', 'replayed_at',
+                    'evidence_sha', 'check', 'exit', 'result', 'required', 'evidence'
+                )
+                Allowed = @(
+                    'protocol', 'receipt_id', 'attest_ref', 'replayed_by', 'replayed_at',
+                    'evidence_sha', 'check', 'exit', 'result', 'required', 'evidence'
+                )
+            }
+        }
         'RECOVERY' {
             return [pscustomobject]@{
                 Required = @(
@@ -513,6 +551,213 @@ function ConvertTo-GatecraftRecoveryProjection {
 
     $json = $projection | ConvertTo-Json -Depth 8 -Compress
     return Protect-GatecraftText -Text $json -KnownSecret $KnownSecret
+}
+
+function Get-GatecraftAttestationEvidenceSha {
+    # The canonical recipe for attestation/v1, documented in
+    # references/receipt-protocol.md. SHA-256 over the UTF-8 bytes of
+    # "<check>\n<exit>\n", uppercase hex. LF only, never CRLF, so the digest a
+    # Windows orchestrator computes is the one a POSIX replayer recomputes.
+    #
+    # Without this, evidence_sha was only ever compared between the two records
+    # and any fabricated 64-hex string agreed with itself -- the chain called
+    # itself a reproduction while reproducing nothing (review round 1 finding 4,
+    # codex/lavoro).
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string] $Check,
+        [Parameter(Mandatory)][AllowEmptyString()][string] $Exit
+    )
+
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Check + "`n" + $Exit + "`n")
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try { $hash = $algorithm.ComputeHash($bytes) } finally { $algorithm.Dispose() }
+    return ([BitConverter]::ToString($hash) -replace '-', '').ToUpperInvariant()
+}
+
+function Test-GatecraftAttestationChain {
+    # attestation/v1 (gatecraft-m54.9): the admissible chain for a bead that
+    # produces no repository artifact -- tracker hygiene, memory correction,
+    # inventory decisions. There is no diff to review and no merge to verify,
+    # so the independence guarantee is REPRODUCTION by a different slug rather
+    # than a SHA-bound reading: the replayer re-runs the same checks and must
+    # observe the same evidence digest. This function judges only the records;
+    # whether a bead is ENTITLED to this chain at all is a measurement of the
+    # repository performed by enforce-gate.ps1, never a caller declaration.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]] $Receipt,
+        [hashtable] $KnownSecret = @{}
+    )
+
+    $issues = [Collections.Generic.List[object]]::new()
+    $parsed = [Collections.Generic.List[object]]::new()
+
+    for ($index = 0; $index -lt $Receipt.Count; $index++) {
+        $item = ConvertFrom-GatecraftReceiptLine -Line $Receipt[$index] -LineNumber ($index + 1) -KnownSecret $KnownSecret
+        $item | Add-Member -NotePropertyName Index -NotePropertyValue ($index + 1)
+        $parsed.Add($item)
+        foreach ($errorItem in $item.Errors) { $issues.Add($errorItem) }
+    }
+
+    foreach ($item in $parsed) {
+        $protocol = Get-GatecraftField -Receipt $item -Name 'protocol'
+        if ($null -ne $protocol -and $protocol -cne 'attestation/v1') {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.protocol-invalid' -Message "Line $($item.LineNumber) does not declare protocol attestation/v1." -Line $item.LineNumber -KnownSecret $KnownSecret))
+        }
+        if ($item.Type -cnotin @('ATTEST_OPEN', 'ATTEST', 'ATTEST_REPLAY')) {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.record-foreign' -Message "Line $($item.LineNumber) is not an attestation record." -Line $item.LineNumber -KnownSecret $KnownSecret))
+        }
+        # ATTEST_OPEN records the anchor, it does not report a run, so it carries
+        # neither exit/result nor evidence lists.
+        if ($item.Type -cne 'ATTEST_OPEN') {
+            if ((Get-GatecraftField -Receipt $item -Name 'exit') -cne '0' -or (Get-GatecraftField -Receipt $item -Name 'result') -cne 'pass') {
+                $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.record-not-pass' -Message "Line $($item.LineNumber) must carry exit=0 and result=pass." -Line $item.LineNumber -KnownSecret $KnownSecret))
+            }
+            foreach ($quotedField in @('required', 'evidence')) {
+                if (-not $item.Quoted.Contains($quotedField) -or -not $item.Quoted[$quotedField]) {
+                    $issues.Add((New-GatecraftProtocolIssue -Code 'receipt.quoting-required' -Message "Line $($item.LineNumber) field $quotedField must be quoted." -Line $item.LineNumber -KnownSecret $KnownSecret))
+                }
+            }
+        }
+        # verification/v2 validates identity tokens and timestamps; this chain
+        # must not become the soft spot where a malformed one gets through
+        # (review round 1 finding 3, codex/lavoro).
+        $identityField = switch ($item.Type) { 'ATTEST_OPEN' { 'opened_by' } 'ATTEST' { 'attested_by' } default { 'replayed_by' } }
+        $timestampField = switch ($item.Type) { 'ATTEST_OPEN' { 'opened_at' } 'ATTEST' { 'attested_at' } default { 'replayed_at' } }
+        $identity = Get-GatecraftField -Receipt $item -Name $identityField
+        if ($null -eq $identity -or $identity -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$') {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.identity-malformed' -Message "Line $($item.LineNumber) field $identityField is not a valid 1-128 character identity token." -Line $item.LineNumber -KnownSecret $KnownSecret))
+        }
+        if (-not (Test-GatecraftIso8601 -Value (Get-GatecraftField -Receipt $item -Name $timestampField))) {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.timestamp-malformed' -Message "Line $($item.LineNumber) field $timestampField is not a timezone-qualified ISO-8601 value." -Line $item.LineNumber -KnownSecret $KnownSecret))
+        }
+    }
+
+    $seenIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($item in $parsed) {
+        $receiptId = Get-GatecraftField -Receipt $item -Name 'receipt_id'
+        if ($null -eq $receiptId -or $receiptId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$') {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'receipt.id-malformed' -Message "Line $($item.LineNumber) has a malformed receipt_id." -Line $item.LineNumber -KnownSecret $KnownSecret))
+        }
+        elseif (-not $seenIds.Add($receiptId)) {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'receipt.id-duplicate' -Message "Line $($item.LineNumber) duplicates an earlier receipt_id." -Line $item.LineNumber -KnownSecret $KnownSecret))
+        }
+    }
+
+    $opens = @($parsed | Where-Object { $_.Type -ceq 'ATTEST_OPEN' })
+    $attests = @($parsed | Where-Object { $_.Type -ceq 'ATTEST' })
+    $replays = @($parsed | Where-Object { $_.Type -ceq 'ATTEST_REPLAY' })
+
+    if ($attests.Count -ne 1) {
+        $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.attest-count' -Message "Require exactly one ATTEST record; found $($attests.Count)." -KnownSecret $KnownSecret))
+    }
+    if ($replays.Count -ne 1) {
+        $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.replay-count' -Message "Require exactly one ATTEST_REPLAY record; found $($replays.Count)." -KnownSecret $KnownSecret))
+    }
+
+    # The anchor is what makes this chain able to speak about work at all. Every
+    # other condition inspects the repository at CLOSE time, which cannot tell
+    # "this bead added nothing" apart from "this bead added something and nobody
+    # labelled it" -- the hole review round 5 (codex/lavoro) reached without
+    # needing any privilege. ATTEST_OPEN is emitted when the bead is claimed,
+    # pinning HEAD before the work, so the window the gate must account for is
+    # bounded by something recorded in advance rather than asserted afterwards.
+    if ($opens.Count -ne 1) {
+        $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.open-count' -Message "Require exactly one ATTEST_OPEN record; found $($opens.Count)." -KnownSecret $KnownSecret))
+    }
+    if ($opens.Count -eq 1) {
+        $open = $opens[0]
+        if ($open.Index -ne 1) {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.open-not-first' -Message "Line $($open.LineNumber) ATTEST_OPEN must be the first receipt: an anchor written after the fact anchors nothing." -Line $open.LineNumber -KnownSecret $KnownSecret))
+        }
+        if ((Get-GatecraftField -Receipt $open -Name 'class') -cne 'no-artifact') {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.class-invalid' -Message "Line $($open.LineNumber) must declare class=no-artifact." -Line $open.LineNumber -KnownSecret $KnownSecret))
+        }
+        if ((Get-GatecraftField -Receipt $open -Name 'anchor_commit') -cnotmatch '^[0-9a-f]{40}$') {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.anchor-malformed' -Message "Line $($open.LineNumber) must declare a full lowercase 40-hex anchor_commit." -Line $open.LineNumber -KnownSecret $KnownSecret))
+        }
+        if ((Get-GatecraftField -Receipt $open -Name 'bead') -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.bead-malformed' -Message "Line $($open.LineNumber) must name the bead this chain closes." -Line $open.LineNumber -KnownSecret $KnownSecret))
+        }
+        if ($attests.Count -eq 1 -and (Get-GatecraftField -Receipt $attests[0] -Name 'open_ref') -cne (Get-GatecraftField -Receipt $open -Name 'receipt_id')) {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.open-unbound' -Message "Line $($attests[0].LineNumber) must reference the ATTEST_OPEN it was anchored by." -Line $attests[0].LineNumber -KnownSecret $KnownSecret))
+        }
+    }
+
+    if ($attests.Count -eq 1) {
+        $attest = $attests[0]
+        if ((Get-GatecraftField -Receipt $attest -Name 'class') -cne 'no-artifact') {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.class-invalid' -Message "Line $($attest.LineNumber) must declare class=no-artifact." -Line $attest.LineNumber -KnownSecret $KnownSecret))
+        }
+        if ((Get-GatecraftField -Receipt $attest -Name 'base_commit') -cnotmatch '^[0-9a-f]{40}$') {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.base-commit-malformed' -Message "Line $($attest.LineNumber) must declare a full lowercase 40-hex base_commit." -Line $attest.LineNumber -KnownSecret $KnownSecret))
+        }
+        if ((Get-GatecraftField -Receipt $attest -Name 'evidence_sha') -cnotmatch '^[0-9A-F]{64}$') {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.evidence-sha-malformed' -Message "Line $($attest.LineNumber) must declare a 64-hex uppercase evidence_sha." -Line $attest.LineNumber -KnownSecret $KnownSecret))
+        }
+        if (-not $attest.Quoted.Contains('check') -or -not $attest.Quoted['check']) {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'receipt.quoting-required' -Message "Line $($attest.LineNumber) field check must be quoted." -Line $attest.LineNumber -KnownSecret $KnownSecret))
+        }
+        $declaredSha = Get-GatecraftField -Receipt $attest -Name 'evidence_sha'
+        $derivedSha = Get-GatecraftAttestationEvidenceSha -Check ([string](Get-GatecraftField -Receipt $attest -Name 'check')) -Exit ([string](Get-GatecraftField -Receipt $attest -Name 'exit'))
+        if ($declaredSha -cne $derivedSha) {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.evidence-sha-not-derived' -Message "Line $($attest.LineNumber) declares an evidence_sha that is not the canonical digest of its own check and exit." -Line $attest.LineNumber -KnownSecret $KnownSecret))
+        }
+        if ([string]::IsNullOrWhiteSpace((Get-GatecraftField -Receipt $attest -Name 'check'))) {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.check-empty' -Message "Line $($attest.LineNumber) has an empty check." -Line $attest.LineNumber -KnownSecret $KnownSecret))
+        }
+    }
+
+    if ($attests.Count -eq 1 -and $replays.Count -eq 1) {
+        $attest = $attests[0]
+        $replay = $replays[0]
+
+        if ($replay.Index -ne $parsed.Count) {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.replay-not-last' -Message "Line $($replay.LineNumber) ATTEST_REPLAY must be the final receipt." -Line $replay.LineNumber -KnownSecret $KnownSecret))
+        }
+        if ((Get-GatecraftField -Receipt $replay -Name 'attest_ref') -cne (Get-GatecraftField -Receipt $attest -Name 'receipt_id')) {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.replay-unbound' -Message "Line $($replay.LineNumber) must reference the ATTEST receipt_id it reproduces." -Line $replay.LineNumber -KnownSecret $KnownSecret))
+        }
+        if ((Get-GatecraftField -Receipt $replay -Name 'evidence_sha') -cne (Get-GatecraftField -Receipt $attest -Name 'evidence_sha')) {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.evidence-sha-mismatch' -Message "Line $($replay.LineNumber) observed a different evidence digest, so it is not a reproduction." -Line $replay.LineNumber -KnownSecret $KnownSecret))
+        }
+        # The whole independence guarantee of this chain. A replay signed by the
+        # attesting slug is self-signing, exactly like an author-issued
+        # REVIEW_PASS in verification/v2.
+        if ((Get-GatecraftField -Receipt $replay -Name 'replayed_by') -ceq (Get-GatecraftField -Receipt $attest -Name 'attested_by')) {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.replay-same-slug' -Message "Line $($replay.LineNumber) was replayed by the attesting slug; reproduction must be independent." -Line $replay.LineNumber -KnownSecret $KnownSecret))
+        }
+
+        # A replay that does not restate the command it ran cannot be checked
+        # against anything: it must carry the same check, not merely the same
+        # opaque digest (review round 1 finding 4, codex/lavoro).
+        if ((Get-GatecraftField -Receipt $replay -Name 'check') -cne (Get-GatecraftField -Receipt $attest -Name 'check')) {
+            $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.replay-check-divergent' -Message "Line $($replay.LineNumber) reproduces a different command than the attestation declares." -Line $replay.LineNumber -KnownSecret $KnownSecret))
+        }
+        foreach ($listField in @('required', 'evidence')) {
+            $attestList = Get-GatecraftEvidenceList -Value (Get-GatecraftField -Receipt $attest -Name $listField)
+            $replayList = Get-GatecraftEvidenceList -Value (Get-GatecraftField -Receipt $replay -Name $listField)
+            if ($null -eq $attestList -or $null -eq $replayList) {
+                $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.evidence-malformed' -Message "Field $listField is malformed or has duplicate identifiers." -KnownSecret $KnownSecret))
+                continue
+            }
+            $attestSorted = [string[]] @($attestList)
+            $replaySorted = [string[]] @($replayList)
+            [Array]::Sort($attestSorted, [StringComparer]::Ordinal)
+            [Array]::Sort($replaySorted, [StringComparer]::Ordinal)
+            if (($attestSorted -join ',') -cne ($replaySorted -join ',')) {
+                $issues.Add((New-GatecraftProtocolIssue -Code 'attestation.evidence-divergent' -Message "Replay $listField identifiers differ from the attestation." -Line $replay.LineNumber -KnownSecret $KnownSecret))
+            }
+        }
+    }
+
+    $reasons = @($issues | ForEach-Object { $_.Code } | Select-Object -Unique)
+    return [pscustomobject][ordered]@{
+        Decision = if ($issues.Count -eq 0) { 'pass' } else { 'block' }
+        Reasons = $reasons
+        Errors = $issues.ToArray()
+        Receipts = $parsed.ToArray()
+    }
 }
 
 function Test-GatecraftVerificationChain {
@@ -1872,6 +2117,8 @@ Export-ModuleMember -Function @(
     'Test-GatecraftRecoveryRecord',
     'ConvertTo-GatecraftRecoveryProjection',
     'Test-GatecraftVerificationChain',
+    'Test-GatecraftAttestationChain',
+    'Get-GatecraftAttestationEvidenceSha',
     'ConvertTo-GatecraftDashboardProjection',
     'Test-GatecraftReclaimBoundary',
     'New-GatecraftCycleBeginMarker',

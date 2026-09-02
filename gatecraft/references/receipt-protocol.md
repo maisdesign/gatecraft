@@ -46,6 +46,8 @@ Emit one receipt per physical line. Start at column one with one of these exact 
 | `REVIEW_CLARIFY` | Record the one permitted response to a block for the original review identity. |
 | `VERIFIED` | Record the final postmerge pass and preserve legacy consumers. |
 | `RECOVERY` | Parse a subject-bound `gatecraft-recovery/v1` attended audit observation; never count it as a verification receipt. |
+| `ATTEST` | Record the checks a no-artifact bead ran under `attestation/v1`; never mix it with a verification receipt. |
+| `ATTEST_REPLAY` | Record an independent reproduction of those checks by a different slug; it terminates an `attestation/v1` chain. |
 
 `RECOVERY` is recognized so malformed recovery text can fail closed, not so it can join this chain. Its exact external merge OID and bead/drift `subject_id` remain audit identifiers only. `Test-GatecraftVerificationChain` always adds `verification.recovery-nonqualifying` for that prefix, regardless of its position or artifact SHA. Validate a standalone audit observation with `Test-GatecraftRecoveryRecord`, use `ConvertTo-GatecraftRecoveryProjection` for durable-safe output, and apply `recovery-protocol.md`.
 
@@ -164,6 +166,74 @@ Require every row in this table to pass before returning `Decision=pass`. When a
 | Exclude recovery observations. | A `RECOVERY` record is audit-only and blocks this supplied chain; never use it for a missing phase, review, final, reorder, SHA repair, or reference repair. |
 
 Return `Decision=block` whenever any condition fails. Return all deterministic reasons that apply. Do not use current time, elapsed age, network state, randomness, provider state, or external packages to decide validity.
+
+## Close a bead that produces no artifact
+
+Some beads change nothing in the repository: tracker hygiene, a memory
+correction, an inventory decision, a rescue that only creates a local ref. They
+have no diff to review, no `artifact_sha` to bind a review to, and no merge to
+verify postmerge. `verification/v2` cannot describe them honestly — two of its
+four required records (the `VERIFIED phase=postmerge` line and a SHA-bound
+review) would assert events that never happened. Emitting them anyway is
+forgery, not paperwork. Close such a bead with `attestation/v1` instead.
+
+| Rule | Requirement |
+| --- | --- |
+| Window | The chain **opens before the work does**. `ATTEST_OPEN`, emitted when the bead is claimed, pins `anchor_commit` = `HEAD` at that moment. At close, every commit in `anchor_commit..HEAD` must name a bead of this project: other beads' work is ordinary and passes, an **unlabelled** commit refuses the close with `attestation-unlabelled-commit`. Without this the chain could not tell "this bead added nothing" from "this bead added something and nobody labelled it" — every other condition inspects close-time state, which cannot distinguish the two. |
+| Entitlement | The class is **measured, never declared**. `check-close` resolves the repository itself: `HEAD` must equal the attested `base_commit`, `git status --porcelain` must be empty, `HEAD` must be contained in what the **remote actually holds** (read with `git ls-remote`, never from `refs/remotes/…`, which is a local cache any local write can rewrite), and no commit reachable from `HEAD` may name the bead. A missing upstream, a branch tracking itself, an unreachable remote, or a remote tip not present locally are each refused with their own code rather than assumed benign. There is no flag for a caller to pass, or to forget. |
+| Identity | `evidence_sha` replaces `artifact_sha`, and it is **derived, not asserted**: uppercase hex SHA-256 over the UTF-8 bytes of `"<check>\n<exit>\n"`, LF only so a Windows attester and a POSIX replayer compute the same digest. `check-close` recomputes it and rejects a digest that is not the canonical one for the declared `check` and `exit`. |
+| Independence | Reproduction replaces reading. Exactly one `ATTEST_REPLAY`, emitted by a slug different from `attested_by`, must restate the **same `check`** and report the same `evidence_sha`. A same-slug replay is self-signing and is refused, exactly like an author-issued `REVIEW_PASS`. |
+| Exclusivity | One bead closes through exactly one chain. Mixing `attestation/v1` and `verification/v2` records fails closed with `attestation-chain-mixed` rather than falling back to whichever one happens to validate. |
+| Discovery | Unlike the legacy prefixes, `ATTEST` and `ATTEST_REPLAY` are recognised as receipts **only** when `protocol=attestation/v1` follows immediately. They are ordinary English words, and a bd comment reading `ATTEST completed inventory review` must never be collected as a receipt and block an unrelated bead. |
+
+```
+ATTEST_OPEN protocol=attestation/v1 receipt_id=<id> class=no-artifact bead=<bead-id> opened_by=<slug> opened_at=<iso8601> anchor_commit=<40-hex-lowercase>
+ATTEST protocol=attestation/v1 receipt_id=<id> class=no-artifact open_ref=<open-id> attested_by=<slug> attested_at=<iso8601> base_commit=<40-hex-lowercase> evidence_sha=<SHA256> check="<exact command>" exit=0 result=pass required="<ordered identifiers>" evidence="<observed identifiers>"
+ATTEST_REPLAY protocol=attestation/v1 receipt_id=<id> attest_ref=<attest-id> replayed_by=<different slug> replayed_at=<iso8601> evidence_sha=<same SHA256> check="<the same exact command>" exit=0 result=pass required="<ordered identifiers>" evidence="<observed identifiers>"
+```
+
+Require exactly one of each, the opening record **first** — an anchor written after the fact anchors nothing — the replay last, identical `required` and
+`evidence` identifier sets on both, `exit=0 result=pass` on both, and — as
+everywhere else in this protocol — well-formed identity tokens, ISO-8601
+timestamps, and unique receipt IDs.
+
+**What the anchor does not prove.** `ATTEST_OPEN` is only worth something if it
+was recorded *before* the work. Nothing in the receipt text establishes that:
+write it late, naming the post-work `HEAD` as `anchor_commit`, and the window is
+empty. Comparing its timestamp against the bead's own start time does not close
+this — a late opening record still carries a timestamp after the start. Closing
+it needs claim and open to be a single act produced by the tracker, not two
+steps an attester can separate, and that is tracked as its own bead rather than
+simulated here. The label scan also needs a project prefix to attribute commits
+by: a bead id with no `-` is refused outright (`attestation-bead-prefix-underivable`)
+rather than deriving a prefix that would fail every commit and merely look
+strict.
+
+**Where the mechanism ends.** Containment is decided against *the remote this
+repository is configured to use*. The gate cannot vouch for that remote's
+identity and deliberately does not try: an actor able to rewrite `.git/config`
+can rewrite this gate's own script, so a URL allowlist here would be theatre
+rather than a control. What the gate does instead is refuse to be silent — a
+pass names what it trusted (`ENFORCE_GATE_PASSED code=ok detail="containment
+decided against remote origin (…) at …"`), so the evidence recorded on the bead
+shows a human which endpoint decided the close. Reading that line is part of
+reviewing the close, not an optional extra. This is the boundary where local
+mechanism stops and human audit begins, and it is stated here rather than
+implied so nobody mistakes the check for proof of publication to a trusted
+host.
+
+**What this proves, and what it does not.** It proves that the repository is
+where the attestation says it is, that nothing was added locally, and that a
+second party ran the same command and observed the same result. It does not
+judge whether the `check` was worth running: `check="true"` reproduces
+perfectly and demonstrates nothing. That judgement stays with the human reading
+the bead, exactly as it does for a gate command in `verification/v2`.
+
+The commit-first bypass — committing the work and then attesting against the
+new `HEAD` — is closed by the upstream containment requirement, not merely
+documented: laundering local work into this path now requires pushing it to the
+tracked branch first, where it is public, attributable, and subject to the
+ordinary audit of whatever landed it.
 
 ## Bind content canonically
 
