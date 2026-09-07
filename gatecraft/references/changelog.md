@@ -4,6 +4,9 @@ Entries before 2026-07-13 predate the rename and refer to the project by its ori
 
 Kept so a future reader (human or agent) can tell what changed and why, without having to diff the whole file against memory. Add a dated entry for any substantive revision; skip purely cosmetic edits.
 
+- **2026-09-07** (ProjectDelta-spv, direct user-authorized preparatory repair):
+  - Added explicit `--main-ref` selection to the foreign-change baseline and sweep, retaining `refs/heads/main` as the default. ProjectDelta uses `master` and previously could not create a baseline. Persist and validate the exact local integration ref, reject mismatched sweep selections and symbolic aliases, and retain branch-movement, foreign-change and process checks. No branch rename or fallback. Added behavioral regression coverage for master, invalid/missing refs, same-SHA ref mismatch, foreign edits and movement; the SHA-256 artifact protocol is unchanged.
+
 - **2026-07-10**:
   - Initial draft (Purpose, Installation, Steps 0–2, Anti-patterns). Added Installation/Onboarding section.
   - Added Step 3 (rate-limit awareness and handoff) after live-testing `/usage` on real profiles.

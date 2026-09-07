@@ -65,6 +65,8 @@ Release opens and strictly validates the persisted record again, compares all th
 
 ## Foreign-change baseline and sweep
 
+Select the integration branch explicitly when it is not `main`: pass `--main-ref refs/heads/master` (or the actual full local branch ref) to **both** `baseline` and `sweep`. Both default to `refs/heads/main` for compatibility. The ref is persisted as `main_ref`; a sweep rejects a different requested ref even if both branches point at the same commit. There is no HEAD/remote fallback or branch creation. Accepted refs use ASCII letters, digits, underscore, dot, slash and hyphen under `refs/heads/`, with no empty/dot-leading components, `..`, trailing dot/slash, or `.lock` suffix; the first branch character is a letter, digit or underscore. Symbolic aliases, missing branches and revision expressions fail closed. All references to `refs/heads/main` in the baseline/sweep procedure below mean this selected, persisted integration ref when the option is supplied. Existing default-main baseline bytes remain unchanged.
+
 The caller supplies the exact checkout top level, an absolute local state root, a stable baseline ID, a nonempty JSON array of owned repository-relative paths, and a nonempty expected-process JSON manifest. Paths must already use normalized forward-slash repository-relative form. Backslashes, absolute paths, dot/traversal segments, `.git`, controls, wildcards, empty segments, duplicates, case collisions, and symlink/reparse escapes are rejected. Worker IDs use `[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}`; each positive PID/start binding must be unique and live.
 
 ```powershell

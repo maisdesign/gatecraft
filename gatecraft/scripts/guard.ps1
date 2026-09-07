@@ -6,12 +6,13 @@ function Write-GuardUsage {
 Usage:
   guard.ps1 acquire --repository-root <absolute-path> --owner-token <opaque-token> --pid <positive-decimal> --process-start <canonical-UTC>
   guard.ps1 release --repository-root <absolute-path> --owner-token <opaque-token> --pid <positive-decimal> --process-start <canonical-UTC>
-  guard.ps1 baseline --repository-root <absolute-path> --state-root <absolute-path> --baseline-id <stable-id> --owned-paths-json <JSON-array> --process-manifest-json <JSON-array>
-  guard.ps1 sweep --repository-root <absolute-path> --state-root <absolute-path> --baseline-id <stable-id>
+  guard.ps1 baseline --repository-root <absolute-path> --state-root <absolute-path> --baseline-id <stable-id> --owned-paths-json <JSON-array> --process-manifest-json <JSON-array> [--main-ref <refs/heads/branch>]
+  guard.ps1 sweep --repository-root <absolute-path> --state-root <absolute-path> --baseline-id <stable-id> [--main-ref <refs/heads/branch>]
   guard.ps1 worktree-remove --repository-root <absolute-path> --worktree-path <absolute-path> --worker-pid <positive-decimal> --worker-process-start <canonical-UTC>
 
 Canonical process timestamps use yyyy-MM-ddTHH:mm:ss.fffffffZ.
 Owner tokens use 32-128 ASCII letters, digits, underscore, or hyphen.
+The integration branch defaults to refs/heads/main. Supply the same --main-ref to baseline and sweep.
 
 Test-only acquire barrier:
   --test-acquire-barrier <absolute-existing-directory> --test-participant <stable-id> --test-timeout-ms <100-30000>
@@ -54,8 +55,8 @@ function Read-GuardArguments {
     $allowedByCommand = @{
         acquire = @('--repository-root', '--owner-token', '--pid', '--process-start', '--test-acquire-barrier', '--test-participant', '--test-timeout-ms')
         release = @('--repository-root', '--owner-token', '--pid', '--process-start')
-        baseline = @('--repository-root', '--state-root', '--baseline-id', '--owned-paths-json', '--process-manifest-json')
-        sweep = @('--repository-root', '--state-root', '--baseline-id')
+        baseline = @('--repository-root', '--state-root', '--baseline-id', '--owned-paths-json', '--process-manifest-json', '--main-ref')
+        sweep = @('--repository-root', '--state-root', '--baseline-id', '--main-ref')
         'worktree-remove' = @('--repository-root', '--worktree-path', '--worker-pid', '--worker-process-start', '--test-max-descendants')
         'probe-child-window' = @('--repository-root', '--parent-pid', '--minimum-start')
     }
@@ -894,9 +895,28 @@ function Assert-ExpectedProcesses {
     foreach ($entry in $Manifest) { Assert-LiveProcessBinding -ProcessId $entry.pid -ExpectedStart $entry.process_start }
 }
 
+function Assert-MainRef {
+    param([Parameter(Mandatory)][AllowEmptyString()][string] $Value)
+    # A deliberately bounded local-branch surface, never HEAD, a remote, or a revision expression.
+    if ($Value -cnotmatch '\Arefs/heads/[A-Za-z0-9_][A-Za-z0-9._/-]*\z' -or $Value.Contains('..') -or $Value.Contains('//') -or $Value.EndsWith('/') -or $Value.EndsWith('.')) { throw 'argument-main-ref-invalid' }
+    foreach ($segment in $Value.Split('/')) {
+        if ($segment.StartsWith('.') -or $segment.EndsWith('.lock', [StringComparison]::OrdinalIgnoreCase)) { throw 'argument-main-ref-invalid' }
+    }
+}
+
+function Get-RequestedMainRef {
+    param([Collections.Generic.Dictionary[string,string]] $Options)
+    $mainRef = if ($Options.ContainsKey('--main-ref')) { $Options['--main-ref'] } else { 'refs/heads/main' }
+    Assert-MainRef $mainRef
+    return $mainRef
+}
+
 function Get-MainSha {
-    param([Parameter(Mandatory)][string] $RepositoryRoot)
-    $sha = ConvertFrom-GitLine -Bytes (Invoke-GitBytes -RepositoryRoot $RepositoryRoot -Arguments @('rev-parse', '--verify', 'refs/heads/main^{commit}') -FailureCode 'git-main-ref-failed') -FailureCode 'git-output-invalid'
+    param([Parameter(Mandatory)][string] $RepositoryRoot, [string] $MainRef = 'refs/heads/main')
+    Assert-MainRef $MainRef
+    $resolvedRef = ConvertFrom-GitLine -Bytes (Invoke-GitBytes -RepositoryRoot $RepositoryRoot -Arguments @('rev-parse', '--verify', '--symbolic-full-name', $MainRef) -FailureCode 'git-main-ref-failed') -FailureCode 'git-output-invalid'
+    if ($resolvedRef -cne $MainRef) { throw 'git-main-ref-invalid' }
+    $sha = ConvertFrom-GitLine -Bytes (Invoke-GitBytes -RepositoryRoot $RepositoryRoot -Arguments @('rev-parse', '--verify', ($MainRef + '^{commit}')) -FailureCode 'git-main-ref-failed') -FailureCode 'git-output-invalid'
     if ($sha -notmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') { throw 'git-main-ref-invalid' }
     return $sha
 }
@@ -1029,13 +1049,13 @@ function Get-DirtyPathRecord {
 }
 
 function New-BaselineRecord {
-    param([string] $BaselineId, [object[]] $DirtyPaths, [object[]] $ExpectedProcesses, [string] $GitCommonDir, [string] $MainSha, [string[]] $OwnedPaths, [string] $RepositoryRoot, [byte[]] $StatusBytes)
+    param([string] $BaselineId, [object[]] $DirtyPaths, [object[]] $ExpectedProcesses, [string] $GitCommonDir, [string] $MainSha, [string[]] $OwnedPaths, [string] $RepositoryRoot, [byte[]] $StatusBytes, [string] $MainRef = 'refs/heads/main')
     return [pscustomobject][ordered]@{
         baseline_id = $BaselineId
         dirty_paths = @($DirtyPaths)
         expected_processes = @($ExpectedProcesses)
         git_common_dir = $GitCommonDir
-        main_ref = 'refs/heads/main'
+        main_ref = $MainRef
         main_sha = $MainSha
         owned_paths = @($OwnedPaths)
         protocol = 'gatecraft-foreign-baseline/v1'
@@ -1074,21 +1094,22 @@ function Write-CreateOnlyUtf8 {
 
 function Invoke-BaselineCreate {
     param([object] $Context, [Collections.Generic.Dictionary[string,string]] $Options)
+    $mainRef = Get-RequestedMainRef $Options
     $baselineId = $Options['--baseline-id']
     Assert-BaselineIdentifier $baselineId
     $owned = @(Read-OwnedPathsJson -Json $Options['--owned-paths-json'] -RepositoryRoot $Context.RepositoryRoot)
     $manifest = @(Read-ProcessManifestJson -Json $Options['--process-manifest-json'])
     Assert-ExpectedProcesses -Manifest $manifest
-    $mainSha = Get-MainSha -RepositoryRoot $Context.RepositoryRoot
+    $mainSha = Get-MainSha -RepositoryRoot $Context.RepositoryRoot -MainRef $mainRef
     $statusBytes = Get-StatusBytes -RepositoryRoot $Context.RepositoryRoot
     $status = ConvertFrom-GitStatus -Bytes $statusBytes -RepositoryRoot $Context.RepositoryRoot
     $dirty = [Collections.Generic.List[object]]::new()
     foreach ($path in $status.Paths) { $dirty.Add((Get-DirtyPathRecord -RepositoryRoot $Context.RepositoryRoot -RelativePath $path)) }
-    $confirmMain = Get-MainSha -RepositoryRoot $Context.RepositoryRoot
+    $confirmMain = Get-MainSha -RepositoryRoot $Context.RepositoryRoot -MainRef $mainRef
     $confirmStatus = Get-StatusBytes -RepositoryRoot $Context.RepositoryRoot
     if ($confirmMain -cne $mainSha -or $confirmStatus.Length -ne $statusBytes.Length -or (Get-Sha256Hex $confirmStatus) -cne (Get-Sha256Hex $statusBytes)) { throw 'baseline-repository-raced' }
     Assert-ExpectedProcesses -Manifest $manifest
-    $record = New-BaselineRecord -BaselineId $baselineId -DirtyPaths @($dirty) -ExpectedProcesses $manifest -GitCommonDir $Context.GitCommonDir -MainSha $mainSha -OwnedPaths $owned -RepositoryRoot $Context.RepositoryRoot -StatusBytes $statusBytes
+    $record = New-BaselineRecord -BaselineId $baselineId -DirtyPaths @($dirty) -ExpectedProcesses $manifest -GitCommonDir $Context.GitCommonDir -MainSha $mainSha -OwnedPaths $owned -RepositoryRoot $Context.RepositoryRoot -StatusBytes $statusBytes -MainRef $mainRef
     $canonical = ConvertTo-CanonicalJson -Value $record -Depth 8
 
     $stateRoot = ConvertTo-LocalFullPath -DeclaredPath $Options['--state-root'] -InvalidCode 'state-root-invalid' -NonLocalCode 'state-root-nonlocal'
@@ -1114,7 +1135,9 @@ function Read-BaselineRecord {
         foreach ($name in @('baseline_id','git_common_dir','main_ref','main_sha','protocol','repository_root','status_base64','status_sha256')) { if ($root[$name].ValueKind -ne [Text.Json.JsonValueKind]::String) { throw 'baseline-record-invalid' } }
         $baselineId = $root['baseline_id'].GetString()
         try { Assert-BaselineIdentifier $baselineId } catch { throw 'baseline-record-invalid' }
-        if ($root['main_ref'].GetString() -cne 'refs/heads/main' -or $root['protocol'].GetString() -cne 'gatecraft-foreign-baseline/v1') { throw 'baseline-record-invalid' }
+        $mainRef = $root['main_ref'].GetString()
+        try { Assert-MainRef $mainRef } catch { throw 'baseline-record-invalid' }
+        if ($root['protocol'].GetString() -cne 'gatecraft-foreign-baseline/v1') { throw 'baseline-record-invalid' }
         $mainSha = $root['main_sha'].GetString()
         if ($mainSha -notmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') { throw 'baseline-record-invalid' }
         try { $statusBytes = [Convert]::FromBase64String($root['status_base64'].GetString()) } catch { throw 'baseline-record-invalid' }
@@ -1144,7 +1167,7 @@ function Read-BaselineRecord {
             $dirty.Add([pscustomobject][ordered]@{ index_sha256 = $fields['index_sha256'].GetString(); kind = $kind; length = $length; path = $dirtyPath; sha256 = $sha })
         }
         $sortedDirty = @($dirty)
-        $record = New-BaselineRecord -BaselineId $baselineId -DirtyPaths $sortedDirty -ExpectedProcesses $manifest -GitCommonDir $root['git_common_dir'].GetString() -MainSha $mainSha -OwnedPaths $owned -RepositoryRoot $root['repository_root'].GetString() -StatusBytes $statusBytes
+        $record = New-BaselineRecord -BaselineId $baselineId -DirtyPaths $sortedDirty -ExpectedProcesses $manifest -GitCommonDir $root['git_common_dir'].GetString() -MainSha $mainSha -OwnedPaths $owned -RepositoryRoot $root['repository_root'].GetString() -StatusBytes $statusBytes -MainRef $mainRef
         if ((ConvertTo-CanonicalJson -Value $record -Depth 8) -cne $file.Text) { throw 'baseline-record-invalid' }
         return [pscustomobject]@{ Record = $record; StatusBytes = $statusBytes }
     }
@@ -1165,6 +1188,7 @@ function Test-HashRecordEqual {
 
 function Invoke-BaselineSweep {
     param([object] $Context, [Collections.Generic.Dictionary[string,string]] $Options)
+    $mainRef = Get-RequestedMainRef $Options
     $baselineId = $Options['--baseline-id']
     Assert-BaselineIdentifier $baselineId
     $stateRoot = ConvertTo-LocalFullPath -DeclaredPath $Options['--state-root'] -InvalidCode 'state-root-invalid' -NonLocalCode 'state-root-nonlocal'
@@ -1178,10 +1202,11 @@ function Invoke-BaselineSweep {
     if (-not [IO.File]::Exists($paths.File)) { throw 'baseline-record-missing' }
     $baseline = Read-BaselineRecord -Path $paths.File
     if ($baseline.Record.baseline_id -cne $baselineId) { throw 'baseline-record-invalid' }
+    if ($baseline.Record.main_ref -cne $mainRef) { throw 'sweep-main-ref-mismatch' }
     if (-not (Test-PathEqual $baseline.Record.repository_root $Context.RepositoryRoot) -or -not (Test-PathEqual $baseline.Record.git_common_dir $Context.GitCommonDir)) { throw 'baseline-repository-mismatch' }
 
     Assert-ExpectedProcesses -Manifest $baseline.Record.expected_processes
-    if ((Get-MainSha -RepositoryRoot $Context.RepositoryRoot) -cne $baseline.Record.main_sha) { throw 'main-moved' }
+    if ((Get-MainSha -RepositoryRoot $Context.RepositoryRoot -MainRef $mainRef) -cne $baseline.Record.main_sha) { throw 'main-moved' }
     try { $baselineStatus = ConvertFrom-GitStatus -Bytes $baseline.StatusBytes -RepositoryRoot $Context.RepositoryRoot }
     catch {
         if ([string]$_.Exception.Message -cmatch '^git-status-') { throw 'baseline-record-invalid' }
@@ -1214,7 +1239,7 @@ function Invoke-BaselineSweep {
         $ownedCount++
     }
     Assert-ExpectedProcesses -Manifest $baseline.Record.expected_processes
-    if ((Get-MainSha -RepositoryRoot $Context.RepositoryRoot) -cne $baseline.Record.main_sha) { throw 'main-moved' }
+    if ((Get-MainSha -RepositoryRoot $Context.RepositoryRoot -MainRef $mainRef) -cne $baseline.Record.main_sha) { throw 'main-moved' }
     $confirmBytes = Get-StatusBytes -RepositoryRoot $Context.RepositoryRoot
     if ($confirmBytes.Length -ne $currentBytes.Length -or (Get-Sha256Hex $confirmBytes) -cne (Get-Sha256Hex $currentBytes)) { throw 'sweep-repository-raced' }
     foreach ($path in $currentFingerprints.Keys) {

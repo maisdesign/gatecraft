@@ -361,6 +361,49 @@ function Get-FileSha {
 try {
     [void][IO.Directory]::CreateDirectory($testRoot)
 
+    # A repository with master and no main must use an explicit, durable integration ref.
+    $masterRepo = New-TestRepository 'explicit-master-repo'
+    Invoke-Git $masterRepo branch -m main master | Out-Null
+    $masterState = Join-Path $testRoot 'explicit-master-state'
+    $masterWorker = Start-TestSleeper
+    $masterArgs = New-BaselineArguments -Repository $masterRepo -StateRoot $masterState -BaselineId master -Manifest (New-ManifestJson $masterWorker)
+    $missingDefault = Invoke-Guard -Arguments $masterArgs
+    Assert-True ($missingDefault.ExitCode -ne 0 -and $missingDefault.Error -match 'code=git-main-ref-failed') 'Missing default main must fail, never silently select HEAD.'
+    Assert-True (-not [IO.Directory]::Exists($masterState)) 'Missing integration ref must not persist a baseline.'
+    $masterCreated = Invoke-Guard -Arguments ($masterArgs + @('--main-ref', 'refs/heads/master'))
+    Assert-Equal $masterCreated.ExitCode 0 "Explicit master baseline must pass. stderr=$($masterCreated.Error)"
+    $masterBaselinePath = Join-Path $masterState 'guard-baselines-v1/master.json'
+    $masterBytes = [IO.File]::ReadAllBytes($masterBaselinePath)
+    $masterRecord = [Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($masterBaselinePath))
+    try { Assert-Equal $masterRecord.RootElement.GetProperty('main_ref').GetString() 'refs/heads/master' 'Baseline must persist the selected local ref.' }
+    finally { $masterRecord.Dispose() }
+    $masterSweepArgs = New-SweepArguments -Repository $masterRepo -StateRoot $masterState -BaselineId master
+    $masterSweep = Invoke-Guard -Arguments ($masterSweepArgs + @('--main-ref', 'refs/heads/master'))
+    Assert-Equal $masterSweep.ExitCode 0 'Unchanged explicit master must sweep clean.'
+    $wrongMain = Invoke-Guard -Arguments $masterSweepArgs
+    Assert-True ($wrongMain.ExitCode -ne 0 -and $wrongMain.Error -match 'code=sweep-main-ref-mismatch') 'Omitting master on sweep must fail rather than trust the stored selection.'
+    Invoke-Git $masterRepo branch other | Out-Null
+    $wrongSameSha = Invoke-Guard -Arguments ($masterSweepArgs + @('--main-ref', 'refs/heads/other'))
+    Assert-True ($wrongSameSha.ExitCode -ne 0 -and $wrongSameSha.Error -match 'code=sweep-main-ref-mismatch') 'A different ref must fail even when its commit is identical.'
+    foreach ($badRef in @('HEAD', 'master', 'refs/remotes/origin/master', 'refs/heads/master~1', 'refs/heads/master^{commit}', 'refs/heads/a..b', 'refs/heads/a//b', 'refs/heads/.hidden', 'refs/heads/a.lock', 'refs/heads/a/', 'refs/heads/a.', "refs/heads/master`n")) {
+        $badResult = Invoke-Guard -Arguments ($masterArgs + @('--main-ref', $badRef))
+        Assert-True ($badResult.ExitCode -ne 0 -and $badResult.Error -match 'code=argument-main-ref-invalid') "Invalid main ref must fail: $badRef"
+        $badSweep = Invoke-Guard -Arguments ($masterSweepArgs + @('--main-ref', $badRef))
+        Assert-True ($badSweep.ExitCode -ne 0 -and $badSweep.Error -match 'code=argument-main-ref-invalid') "Invalid sweep ref must fail: $badRef"
+    }
+    Invoke-Git $masterRepo symbolic-ref refs/heads/alias refs/heads/master | Out-Null
+    $aliasResult = Invoke-Guard -Arguments ($masterArgs + @('--main-ref', 'refs/heads/alias'))
+    Assert-True ($aliasResult.ExitCode -ne 0 -and $aliasResult.Error -match 'code=git-main-ref-invalid') 'A symbolic branch alias must not substitute another integration branch.'
+    [IO.File]::WriteAllText((Join-Path $masterRepo 'foreign.txt'), "foreign-master-edit`n", $utf8)
+    $masterForeign = Invoke-Guard -Arguments ($masterSweepArgs + @('--main-ref', 'refs/heads/master'))
+    Assert-True ($masterForeign.ExitCode -ne 0 -and $masterForeign.Error -match 'code=foreign-change') 'Explicit master must retain the foreign-change check.'
+    [IO.File]::WriteAllText((Join-Path $masterRepo 'foreign.txt'), "foreign-base`n", $utf8)
+    Invoke-Git $masterRepo commit --allow-empty -m master-moved | Out-Null
+    $masterMoved = Invoke-Guard -Arguments ($masterSweepArgs + @('--main-ref', 'refs/heads/master'))
+    Assert-True ($masterMoved.ExitCode -ne 0 -and $masterMoved.Error -match 'code=main-moved') 'Moving master must fail even with a clean checkout.'
+    Assert-True (Test-BytesEqual ([IO.File]::ReadAllBytes($masterBaselinePath)) $masterBytes) 'All sweeps and failed creates must preserve baseline bytes.'
+    [Console]::Out.WriteLine(' - explicit master: persisted ref, mismatch, malformed ref, foreign edit and moved branch checks passed')
+
     # Production rejects synchronization controls before creating the guard directory.
     $controlRepo = New-TestRepository 'controls-repo'
     $controlOwner = Start-TestSleeper
