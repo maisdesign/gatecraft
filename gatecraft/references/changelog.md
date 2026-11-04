@@ -4,6 +4,10 @@ Entries before 2026-07-13 predate the rename and refer to the project by its ori
 
 Kept so a future reader (human or agent) can tell what changed and why, without having to diff the whole file against memory. Add a dated entry for any substantive revision; skip purely cosmetic edits.
 
+- **2026-11-04** (dashboard live updates, user-requested):
+  - `dashboard.md` documents bd-mission-control's optional follow helper (`scripts/follow.mjs`, upstream `main` 730f67e): bd >= 1.3.0 events journal, `--checkpoint` replay, `--out` snapshot, exit codes 3/4, clean stop on Windows. It is preferred over the Dolt-directory watcher, which stays the fallback for older `bd`. Stated that the installer does not vendor the helper; run it from the clone.
+  - Step 0.11 offers the helper with `bd` >= 1.3.0 and asks before enabling the workspace-wide events journal.
+
 - **2026-09-07** (ProjectDelta-spv, direct user-authorized preparatory repair):
   - Added explicit `--main-ref` selection to the foreign-change baseline and sweep, retaining `refs/heads/main` as the default. ProjectDelta uses `master` and previously could not create a baseline. Persist and validate the exact local integration ref, reject mismatched sweep selections and symbolic aliases, and retain branch-movement, foreign-change and process checks. No branch rename or fallback. Added behavioral regression coverage for master, invalid/missing refs, same-SHA ref mismatch, foreign edits and movement; the SHA-256 artifact protocol is unchanged.
 
