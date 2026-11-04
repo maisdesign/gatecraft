@@ -342,9 +342,289 @@ $mergeMalformedArtifactSha = Invoke-CheckMerge -RepositoryRoot $heldRepo -Receip
 Assert-True (-not $mergeMalformedArtifactSha.Ok) 'A malformed --artifact-sha must be rejected.'
 Assert-Equal $mergeMalformedArtifactSha.Code 'argument-artifact-sha-malformed' 'Malformed --artifact-sha must report argument-artifact-sha-malformed.'
 
+
+# =====================================================================
+# attestation/v1: closing a bead that produces no repository artifact
+# (gatecraft-m54.9). The light path is EARNED by measuring the repository,
+# never granted by a caller declaration or a flag -- the same reasoning
+# that made --low-risk-no-review-required an opt-out rather than an
+# opt-in (review round 1, codex/lavoro, gatecraft-i4j).
+# =====================================================================
+
+foreach ($prefix in @('ATTEST', 'ATTEST_OPEN', 'ATTEST_REPLAY')) {
+    Assert-True (Test-GatecraftReceiptCandidateLine -Line "$prefix protocol=attestation/v1 receipt_id=x") "Attestation receipt prefix $prefix must be discoverable."
+}
+# ...and must not swallow ordinary narrative that merely opens with the same
+# English word: discovering it would block an unrelated bead (round 1 finding 2,
+# the regression class commit 714947e closed for "AUDIT ...").
+foreach ($narrative in @('ATTEST completed inventory review', 'ATTEST_REPLAY was discussed with the user', 'ATTEST_OPEN filed this morning', 'ATTESTATION pending', 'ATTEST protocol=verification/v2 receipt_id=x')) {
+    Assert-True (-not (Test-GatecraftReceiptCandidateLine -Line $narrative)) "Narrative must not be discovered as a receipt: $narrative"
+}
+
+function New-TestRepositoryWithUpstream {
+    param([string] $Name)
+    $path = New-TestRepository -Name $Name
+    $remotePath = Join-Path $testRoot ($Name + '-remote.git')
+    & git init --bare --quiet $remotePath | Out-Null
+    & git -C $path remote add origin $remotePath | Out-Null
+    $branch = (& git -C $path rev-parse --abbrev-ref HEAD).Trim()
+    & git -C $path push --quiet -u origin $branch | Out-Null
+    return $path
+}
+
+# This digest was computed OUTSIDE this codebase (printf '<check>\n0\n' |
+# sha256sum) so the assertion is not the implementation agreeing with itself.
+$attestCheck = 'git rev-parse --verify rescue/gc-ui.3'
+$attestEvidenceSha = 'E9EDF820A41913AB691B4C269CB13471E3B9C6217C091AC637D36D32F29A8F3F'
+Assert-Equal (Get-GatecraftAttestationEvidenceSha -Check $attestCheck -Exit '0') $attestEvidenceSha 'The canonical evidence digest must match an independently computed SHA-256.'
+
+$attesterSlug = 'claude-cli/personale'
+$replayerSlug = 'codex/lavoro'
+
+function New-AttestLines {
+    param(
+        [string] $BaseCommit,
+        [string] $Anchor = $null,
+        [string] $Bead = 'gatecraft-test',
+        [string] $EvidenceSha = $attestEvidenceSha,
+        [string] $ReplayEvidenceSha = $null,
+        [string] $AttestedBy = $attesterSlug,
+        [string] $ReplayedBy = $replayerSlug,
+        [string] $ReplayCheck = $null,
+        [string] $AttestedAt = '2026-09-02T10:52:00Z',
+        [string] $OpenRef = 'open-1',
+        [switch] $OmitOpen
+    )
+    if (-not $Anchor) { $Anchor = $BaseCommit }
+    if (-not $ReplayEvidenceSha) { $ReplayEvidenceSha = $EvidenceSha }
+    if (-not $ReplayCheck) { $ReplayCheck = $attestCheck }
+    $lines = @(
+        "ATTEST_OPEN protocol=attestation/v1 receipt_id=open-1 class=no-artifact bead=$Bead opened_by=$AttestedBy opened_at=2026-09-02T09:00:00Z anchor_commit=$Anchor"
+        "ATTEST protocol=attestation/v1 receipt_id=attest-1 class=no-artifact open_ref=$OpenRef attested_by=$AttestedBy attested_at=$AttestedAt base_commit=$BaseCommit evidence_sha=$EvidenceSha check=`"$attestCheck`" exit=0 result=pass required=`"ref-exists`" evidence=`"ref-exists`""
+        "ATTEST_REPLAY protocol=attestation/v1 receipt_id=replay-1 attest_ref=attest-1 replayed_by=$ReplayedBy replayed_at=2026-09-02T11:10:00Z evidence_sha=$ReplayEvidenceSha check=`"$ReplayCheck`" exit=0 result=pass required=`"ref-exists`" evidence=`"ref-exists`""
+    )
+    if ($OmitOpen) { return $lines[1..2] }
+    return $lines
+}
+
+$attestRepo = New-TestRepositoryWithUpstream -Name 'attest-clean'
+$attestHead = (& git -C $attestRepo rev-parse HEAD).Trim()
+
+# --- the whole point: a no-artifact bead closes with exit 0, forging nothing ---
+$attestOkFile = Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $attestHead)
+$attestOk = Invoke-CheckClose -RepositoryRoot $attestRepo -ReceiptFile $attestOkFile
+Assert-True $attestOk.Ok "check-close must accept a complete attestation/v1 chain on an unchanged, fully published repository. Detail=$($attestOk.Detail)"
+Assert-Equal $attestOk.Code 'ok' 'An accepted attestation must report code ok, not merely a truthy Ok (round 1 finding 5).'
+Assert-True ($attestOk.Detail -match 'containment decided against remote') 'An accepted attestation must name the remote and tip it trusted: the gate cannot vouch for that endpoint, so it must at least not be silent about which one decided the close (round 4 finding, codex/lavoro).'
+
+# --- a dirty working tree disqualifies the light path ---
+[IO.File]::WriteAllText((Join-Path $attestRepo 'dirty.txt'), "changed`n")
+$attestDirty = Invoke-CheckClose -RepositoryRoot $attestRepo -ReceiptFile $attestOkFile
+Assert-True (-not $attestDirty.Ok) 'A dirty working tree must disqualify the attestation path.'
+Assert-Equal $attestDirty.Code 'attestation-repository-changed' 'A dirty tree must report attestation-repository-changed.'
+[IO.File]::Delete((Join-Path $attestRepo 'dirty.txt'))
+
+# --- round 1 finding 1: committing the work FIRST and attesting against the new
+#     HEAD used to satisfy both HEAD-equality and a clean tree. The branch now
+#     also has to carry nothing unpublished, so the laundering no longer works ---
+$bypassRepo = New-TestRepositoryWithUpstream -Name 'attest-commit-first'
+$bypassSeed = (& git -C $bypassRepo rev-parse HEAD).Trim()
+[IO.File]::WriteAllText((Join-Path $bypassRepo 'artifact.txt'), "real work`n")
+& git -C $bypassRepo add -A | Out-Null
+& git -C $bypassRepo commit -m 'real change' --quiet | Out-Null
+$bypassHead = (& git -C $bypassRepo rev-parse HEAD).Trim()
+$bypassFile = Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $bypassHead)
+$bypass = Invoke-CheckClose -RepositoryRoot $bypassRepo -ReceiptFile $bypassFile
+Assert-True (-not $bypass.Ok) 'Committing the work first and attesting against the new HEAD must not authorize the light path.'
+Assert-Equal $bypass.Code 'attestation-repository-changed' 'The commit-first bypass must report attestation-repository-changed.'
+
+# --- ...and attesting against the OLD base after moving HEAD fails too ---
+$movedFile = Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $bypassSeed)
+$moved = Invoke-CheckClose -RepositoryRoot $bypassRepo -ReceiptFile $movedFile
+Assert-True (-not $moved.Ok) 'A bead whose work landed must not close through the attestation path.'
+Assert-Equal $moved.Code 'attestation-repository-changed' 'A moved HEAD must report attestation-repository-changed.'
+
+# --- with no upstream at all, enforce-gate cannot establish that nothing was
+#     added locally, so it must refuse rather than assume ---
+$noUpstreamRepo = New-TestRepository -Name 'attest-no-upstream'
+$noUpstreamHead = (& git -C $noUpstreamRepo rev-parse HEAD).Trim()
+$noUpstream = Invoke-CheckClose -RepositoryRoot $noUpstreamRepo -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $noUpstreamHead))
+Assert-True (-not $noUpstream.Ok) 'An untracked branch must not satisfy the attestation path.'
+Assert-Equal $noUpstream.Code 'attestation-upstream-missing' 'A missing upstream must report attestation-upstream-missing.'
+
+# --- the replay is the independence guarantee: same slug is self-signing ---
+$sameSlug = Invoke-CheckClose -RepositoryRoot $attestRepo -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $attestHead -ReplayedBy $attesterSlug))
+Assert-True (-not $sameSlug.Ok) 'A replay performed by the attesting slug is self-signing and must not be admissible.'
+Assert-Equal $sameSlug.Code 'attestation-chain-invalid' 'A same-slug replay must report attestation-chain-invalid.'
+Assert-True ($sameSlug.Detail.Contains('attestation.replay-same-slug')) 'attestation-chain-invalid is one bucket covering many distinct issues: assert the specific reason too, or a same-slug replay could be passing because of an unrelated defect.'
+
+# --- round 1 finding 4: evidence_sha must be DERIVED from the check and its
+#     exit, not merely agreed between two records. Two records sharing a
+#     fabricated digest reproduce nothing ---
+$fabricated = Invoke-CheckClose -RepositoryRoot $attestRepo -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $attestHead -EvidenceSha ('A' * 64)))
+Assert-True (-not $fabricated.Ok) 'A fabricated evidence_sha agreed by both records must not be admissible.'
+Assert-Equal $fabricated.Code 'attestation-chain-invalid' 'A non-derived evidence_sha must report attestation-chain-invalid.'
+Assert-True ($fabricated.Detail.Contains('attestation.evidence-sha-not-derived')) 'attestation-chain-invalid is one bucket covering many distinct issues: assert the specific reason too, or a non-derived digest could be passing because of an unrelated defect.'
+
+# --- ...and a replay that ran a different command is not a reproduction ---
+$otherCheck = Invoke-CheckClose -RepositoryRoot $attestRepo -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $attestHead -ReplayCheck 'echo something else'))
+Assert-True (-not $otherCheck.Ok) 'A replay restating a different command is not a reproduction.'
+Assert-Equal $otherCheck.Code 'attestation-chain-invalid' 'A divergent replay check must report attestation-chain-invalid.'
+Assert-True ($otherCheck.Detail.Contains('attestation.replay-check-divergent')) 'attestation-chain-invalid is one bucket covering many distinct issues: assert the specific reason too, or a divergent replay check could be passing because of an unrelated defect.'
+
+# --- a replay reporting a different digest is not a reproduction either ---
+$mismatch = Invoke-CheckClose -RepositoryRoot $attestRepo -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $attestHead -ReplayEvidenceSha ('B' * 64)))
+Assert-True (-not $mismatch.Ok) 'A replay reporting a different evidence_sha is not an independent reproduction.'
+Assert-Equal $mismatch.Code 'attestation-chain-invalid' 'An evidence_sha mismatch must report attestation-chain-invalid.'
+Assert-True ($mismatch.Detail.Contains('attestation.evidence-sha-mismatch')) 'attestation-chain-invalid is one bucket covering many distinct issues: assert the specific reason too, or a digest mismatch could be passing because of an unrelated defect.'
+
+# --- round 1 finding 3: identities and timestamps must be validated here too ---
+$badSlug = Invoke-CheckClose -RepositoryRoot $attestRepo -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $attestHead -AttestedBy '-not-a-token'))
+Assert-True (-not $badSlug.Ok) 'A malformed identity token must not be admissible.'
+Assert-Equal $badSlug.Code 'attestation-chain-invalid' 'A malformed identity must report attestation-chain-invalid.'
+Assert-True ($badSlug.Detail.Contains('attestation.identity-malformed')) 'attestation-chain-invalid is one bucket covering many distinct issues: assert the specific reason too, or a malformed identity could be passing because of an unrelated defect.'
+$badStamp = Invoke-CheckClose -RepositoryRoot $attestRepo -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $attestHead -AttestedAt 'not-a-date'))
+Assert-True (-not $badStamp.Ok) 'A malformed timestamp must not be admissible.'
+Assert-Equal $badStamp.Code 'attestation-chain-invalid' 'A malformed timestamp must report attestation-chain-invalid.'
+Assert-True ($badStamp.Detail.Contains('attestation.timestamp-malformed')) 'attestation-chain-invalid is one bucket covering many distinct issues: assert the specific reason too, or a malformed timestamp could be passing because of an unrelated defect.'
+
+# --- an attestation alone, with nobody reproducing it, closes nothing ---
+$lone = Invoke-CheckClose -RepositoryRoot $attestRepo -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $attestHead)[0..1])
+Assert-True (-not $lone.Ok) 'An ATTEST with no ATTEST_REPLAY must not close a bead.'
+Assert-Equal $lone.Code 'attestation-chain-invalid' 'A missing replay must report attestation-chain-invalid.'
+Assert-True ($lone.Detail.Contains('attestation.replay-count')) 'attestation-chain-invalid is one bucket covering many distinct issues: assert the specific reason too, or an absent replay could be passing because of an unrelated defect.'
+
+# --- round 2 finding 1: a branch can be configured to track ITSELF, which made
+#     the containment check trivially true against a ref the attester controls ---
+$selfUpstreamRepo = New-TestRepository -Name 'attest-self-upstream'
+$selfBranch = (& git -C $selfUpstreamRepo rev-parse --abbrev-ref HEAD).Trim()
+& git -C $selfUpstreamRepo config "branch.$selfBranch.remote" '.' | Out-Null
+& git -C $selfUpstreamRepo config "branch.$selfBranch.merge" "refs/heads/$selfBranch" | Out-Null
+$selfHead = (& git -C $selfUpstreamRepo rev-parse HEAD).Trim()
+$selfUpstream = Invoke-CheckClose -RepositoryRoot $selfUpstreamRepo -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $selfHead))
+Assert-True (-not $selfUpstream.Ok) 'A branch tracking itself must not satisfy the containment requirement.'
+Assert-Equal $selfUpstream.Code 'attestation-upstream-not-remote' 'A non-remote upstream must report attestation-upstream-not-remote.'
+
+# --- round 2 finding 1, second half: publishing the work first was the escape
+#     the round-1 fix left open. A commit naming the bead now disqualifies it ---
+$landedRepo = New-TestRepositoryWithUpstream -Name 'attest-bead-landed'
+[IO.File]::WriteAllText((Join-Path $landedRepo 'landed.txt'), "real work`n")
+& git -C $landedRepo add -A | Out-Null
+& git -C $landedRepo commit -m 'feat: real change (gatecraft-zzz)' --quiet | Out-Null
+& git -C $landedRepo push --quiet | Out-Null
+$landedHead = (& git -C $landedRepo rev-parse HEAD).Trim()
+$landedFile = Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $landedHead -Bead 'gatecraft-zzz')
+$landed = Invoke-CheckClose -RepositoryRoot $landedRepo -BeadId 'gatecraft-zzz' -ReceiptFile $landedFile
+Assert-True (-not $landed.Ok) 'Publishing the work first must not launder a repository-changing bead into the light path.'
+Assert-Equal $landed.Code 'attestation-bead-has-commits' 'A bead named by a commit must report attestation-bead-has-commits.'
+
+# --- ...and that scan must not refuse a legitimate no-artifact bead: a check
+#     that refuses everything would pass the assertion above for free ---
+$cleanBead = Invoke-CheckClose -RepositoryRoot $landedRepo -BeadId 'gatecraft-not-mentioned' -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $landedHead -Bead 'gatecraft-not-mentioned'))
+Assert-True $cleanBead.Ok "A bead named by no commit must still close. Detail=$($cleanBead.Detail)"
+Assert-Equal $cleanBead.Code 'ok' 'A legitimate no-artifact close must still report code ok.'
+
+# --- the bead-id scan is a substring match in git, so it must not refuse a
+#     bead whose id is a prefix of the one actually named in the commit ---
+$prefixRepo = New-TestRepositoryWithUpstream -Name 'attest-bead-prefix'
+[IO.File]::WriteAllText((Join-Path $prefixRepo 'other.txt'), "other work`n")
+& git -C $prefixRepo add -A | Out-Null
+& git -C $prefixRepo commit -m 'feat: unrelated change (gatecraft-m54.90)' --quiet | Out-Null
+& git -C $prefixRepo push --quiet | Out-Null
+$prefixHead = (& git -C $prefixRepo rev-parse HEAD).Trim()
+$prefixFile = Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $prefixHead -Bead 'gatecraft-m54.9')
+$prefixOk = Invoke-CheckClose -RepositoryRoot $prefixRepo -BeadId 'gatecraft-m54.9' -ReceiptFile $prefixFile
+Assert-True $prefixOk.Ok "A bead whose id is only a prefix of the one named in the commit must still close. Detail=$($prefixOk.Detail)"
+Assert-Equal $prefixOk.Code 'ok' 'A prefix-only match must not be treated as the bead landing work.'
+$prefixHit = Invoke-CheckClose -RepositoryRoot $prefixRepo -BeadId 'gatecraft-m54.90' -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $prefixHead -Bead 'gatecraft-m54.90'))
+Assert-True (-not $prefixHit.Ok) 'The bead actually named in the commit must still be refused.'
+Assert-Equal $prefixHit.Code 'attestation-bead-has-commits' 'The exact bead named must report attestation-bead-has-commits.'
+
+# --- round 3 finding 1, measured by the reviewer: refs/remotes/... is an
+#     ordinary local ref. Advancing it to an unpushed commit made the previous
+#     containment check return ok. Containment is now decided by asking the
+#     remote itself, so forging the cache proves nothing ---
+$forgedRepo = New-TestRepositoryWithUpstream -Name 'attest-forged-tracking'
+[IO.File]::WriteAllText((Join-Path $forgedRepo 'unpublished.txt'), "unpublished work`n")
+& git -C $forgedRepo add -A | Out-Null
+& git -C $forgedRepo commit -m 'unpublished change' --quiet | Out-Null
+$forgedHead = (& git -C $forgedRepo rev-parse HEAD).Trim()
+$forgedBranch = (& git -C $forgedRepo rev-parse --abbrev-ref HEAD).Trim()
+& git -C $forgedRepo update-ref "refs/remotes/origin/$forgedBranch" $forgedHead | Out-Null
+$forged = Invoke-CheckClose -RepositoryRoot $forgedRepo -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $forgedHead))
+Assert-True (-not $forged.Ok) 'Rewriting the local remote-tracking ref must not establish that anything was published.'
+Assert-Equal $forged.Code 'attestation-repository-changed' 'A forged tracking ref must report attestation-repository-changed.'
+
+# --- and when the remote cannot be read at all, refuse rather than silently
+#     fall back to the cache the attester can rewrite ---
+$goneRepo = New-TestRepositoryWithUpstream -Name 'attest-remote-gone'
+$goneHead = (& git -C $goneRepo rev-parse HEAD).Trim()
+& git -C $goneRepo remote set-url origin (Join-Path $testRoot 'no-such-remote.git') | Out-Null
+$gone = Invoke-CheckClose -RepositoryRoot $goneRepo -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $goneHead))
+Assert-True (-not $gone.Ok) 'An unreachable remote must refuse rather than fall back to the local cache.'
+Assert-Equal $gone.Code 'attestation-remote-unreachable' 'An unreachable remote must report attestation-remote-unreachable.'
+
+# --- round 5 finding, the one that needed no privilege at all: commit the work
+#     with a message that omits the bead id, push it, attest against the new
+#     HEAD. Every close-time condition was satisfied. The anchor pinned when the
+#     bead was claimed is what makes the window visible ---
+$windowRepo = New-TestRepositoryWithUpstream -Name 'attest-unlabelled-window'
+$windowAnchor = (& git -C $windowRepo rev-parse HEAD).Trim()
+[IO.File]::WriteAllText((Join-Path $windowRepo 'artifact.txt'), "smuggled work`n")
+& git -C $windowRepo add -A | Out-Null
+& git -C $windowRepo commit -m 'inventory cleanup' --quiet | Out-Null
+& git -C $windowRepo push --quiet | Out-Null
+$windowHead = (& git -C $windowRepo rev-parse HEAD).Trim()
+$smuggled = Invoke-CheckClose -RepositoryRoot $windowRepo -BeadId 'gatecraft-test' -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $windowHead -Anchor $windowAnchor))
+Assert-True (-not $smuggled.Ok) 'An unlabelled commit inside the open window must not be closeable through the light path.'
+Assert-Equal $smuggled.Code 'attestation-unlabelled-commit' 'An unlabelled commit in the window must report attestation-unlabelled-commit.'
+
+# --- but other beads must keep working: a LABELLED commit in the same window is
+#     ordinary parallel work, not an unattributed artifact ---
+$sharedRepo = New-TestRepositoryWithUpstream -Name 'attest-labelled-window'
+$sharedAnchor = (& git -C $sharedRepo rev-parse HEAD).Trim()
+[IO.File]::WriteAllText((Join-Path $sharedRepo 'elsewhere.txt'), "another bead work`n")
+& git -C $sharedRepo add -A | Out-Null
+& git -C $sharedRepo commit -m 'feat: unrelated work (gatecraft-other)' --quiet | Out-Null
+& git -C $sharedRepo push --quiet | Out-Null
+$sharedHead = (& git -C $sharedRepo rev-parse HEAD).Trim()
+$shared = Invoke-CheckClose -RepositoryRoot $sharedRepo -BeadId 'gatecraft-test' -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $sharedHead -Anchor $sharedAnchor))
+Assert-True $shared.Ok "Another bead's labelled work in the same window must not block a no-artifact close. Detail=$($shared.Detail)"
+Assert-Equal $shared.Code 'ok' 'A labelled intervening commit must still allow the close.'
+
+# --- an anchor that is not an ancestor describes a history this close is not
+#     about, so it decides nothing ---
+$strayAnchor = Invoke-CheckClose -RepositoryRoot $sharedRepo -BeadId 'gatecraft-test' -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $sharedHead -Anchor ('0' * 40)))
+Assert-True (-not $strayAnchor.Ok) 'An anchor that is not present must not decide a close.'
+Assert-Equal $strayAnchor.Code 'attestation-anchor-unreachable' 'A missing anchor must report attestation-anchor-unreachable.'
+
+# --- and a chain with no opening record has no window at all ---
+$noOpen = Invoke-CheckClose -RepositoryRoot $sharedRepo -BeadId 'gatecraft-test' -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $sharedHead -Anchor $sharedAnchor -OmitOpen))
+Assert-True (-not $noOpen.Ok) 'A chain with no ATTEST_OPEN must not close a bead.'
+Assert-Equal $noOpen.Code 'attestation-chain-invalid' 'A missing opening record must report attestation-chain-invalid.'
+Assert-True ($noOpen.Detail.Contains('attestation.open-count')) 'The missing opening record must be named specifically, not left to the bucket code.'
+
+# --- a chain opened for one bead must not be spent closing another ---
+$wrongBead = Invoke-CheckClose -RepositoryRoot $sharedRepo -BeadId 'gatecraft-somethingelse' -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $sharedHead -Anchor $sharedAnchor))
+Assert-True (-not $wrongBead.Ok) 'A chain opened for one bead must not close a different one.'
+Assert-Equal $wrongBead.Code 'attestation-bead-mismatch' 'A bead mismatch must report attestation-bead-mismatch.'
+
+# --- round 6: a bead id with no project prefix would have derived "id-" and
+#     silently treated every commit in the window as unlabelled. That looks
+#     strict and is really an accident, so it is refused by name ---
+$noPrefix = Invoke-CheckClose -RepositoryRoot $sharedRepo -BeadId 'beadwithoutprefix' -ReceiptFile (Write-ReceiptFile -Lines (New-AttestLines -BaseCommit $sharedHead -Anchor $sharedAnchor -Bead 'beadwithoutprefix'))
+Assert-True (-not $noPrefix.Ok) 'A bead id with no derivable project prefix must not decide a close.'
+Assert-Equal $noPrefix.Code 'attestation-bead-prefix-underivable' 'An underivable prefix must be refused by name, not by accidentally failing every commit.'
+
+# --- mixing the two chains is ambiguous and must fail closed, never fall back
+#     to whichever one happens to validate ---
+$mixed = Invoke-CheckClose -RepositoryRoot $attestRepo -ReceiptFile (Write-ReceiptFile -Lines (@($validChainLines) + (New-AttestLines -BaseCommit $attestHead)))
+Assert-True (-not $mixed.Ok) 'A chain mixing verification/v2 and attestation/v1 records must fail closed.'
+Assert-Equal $mixed.Code 'attestation-chain-mixed' 'A mixed chain must report attestation-chain-mixed.'
+
 if ($failures.Count -gt 0) {
     foreach ($failure in $failures) { [Console]::Error.WriteLine("ASSERTION FAILED: $failure") }
     exit 1
 }
 
-[Console]::Out.WriteLine('Enforce-gate gate passed: local-guard binding (missing/wrong-pid/wrong-start/malformed/held), check-merge baseline and bound-review requirements, check-close full verification/v2 chain reuse, check-push manual-only/branch-only/malformed policy, and end-to-end CLI exit codes are green.')
+[Console]::Out.WriteLine('Enforce-gate gate passed: local-guard binding (missing/wrong-pid/wrong-start/malformed/held), check-merge baseline and bound-review requirements, check-close full verification/v2 chain reuse, attestation/v1 for no-artifact beads (earned by measuring the repository, refused on a dirty tree, a moved HEAD, unpublished local commits, a forged remote-tracking ref, an unreachable remote, a self-tracking branch, a missing upstream, a commit naming the bead, an unlabelled commit inside the anchored window, a missing or misplaced opening record, an unreachable anchor or a bead mismatch, refused for a same-slug replay, a non-derived evidence digest, a divergent replay check or digest, a malformed identity or timestamp, an absent replay, narrative prose that merely opens with ATTEST, or a chain mixed with verification/v2), check-push manual-only/branch-only/malformed policy, and end-to-end CLI exit codes are green.')

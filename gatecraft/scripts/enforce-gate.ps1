@@ -76,7 +76,9 @@ function Complete-EnforceGate {
     elseif ($Code -match '^push-') { $exitCode = 77 }
 
     if ($exitCode -eq 0) {
-        [Console]::Out.WriteLine('ENFORCE_GATE_PASSED code=ok')
+        $passLine = 'ENFORCE_GATE_PASSED code=ok'
+        if ($Detail) { $passLine += " detail=`"$($Detail -replace '"', '\"')`"" }
+        [Console]::Out.WriteLine($passLine)
         exit 0
     }
     $line = "ENFORCE_GATE_FAILED code=$Code"
@@ -190,7 +192,16 @@ function Get-BeadReceiptLines {
 
 function Test-GatecraftReceiptCandidateLine {
     param([AllowEmptyString()][string] $Line)
-    return $Line -match '^(?:VERIFY_PHASE|VERIFIED|RECOVERY|REVIEW_PASS|REVIEW_BLOCK|REVIEW_INCONCLUSIVE|REVIEW_CLARIFY)\s'
+    # The attestation prefixes are ordinary English words in a way the legacy
+    # prefixes are not: "ATTEST completed inventory review" is a plausible bd
+    # comment, and discovering it as a receipt can block an unrelated bead
+    # (review round 1 finding 2, codex/lavoro -- the same regression class commit
+    # 714947e closed for "AUDIT ..."). They are therefore recognised only when
+    # the protocol token itself follows. The legacy prefixes deliberately keep
+    # their looser rule here: narrowing them changes how already-recorded chains
+    # are discovered, which is a separate decision carrying its own risk.
+    if ($Line -match '^(?:VERIFY_PHASE|VERIFIED|RECOVERY|REVIEW_PASS|REVIEW_BLOCK|REVIEW_INCONCLUSIVE|REVIEW_CLARIFY)\s') { return $true }
+    return $Line -match '^(?:ATTEST_REPLAY|ATTEST_OPEN|ATTEST)\s+protocol=attestation/v1(?:\s|$)'
 }
 
 function Get-ReceiptLinesForCheck {
@@ -265,6 +276,172 @@ function Invoke-CheckMerge {
     return [pscustomobject]@{ Ok = $true; Code = 'ok'; Detail = '' }
 }
 
+function Invoke-CheckCloseAttestation {
+    # The light path is EARNED, not declared: enforce-gate measures the
+    # repository itself. A bead whose work actually landed -- HEAD moved off the
+    # attested base_commit, or a dirty tree -- cannot use it, so there is no flag
+    # a caller can forget (or remember) that would let real code past review.
+    # This is deliberately stronger than check-merge's --low-risk-no-review-required,
+    # whose opt-in ancestor was rejected in review round 1 (codex/lavoro,
+    # gatecraft-i4j) precisely for leaving safety to the memory of the caller.
+    #
+    # Residual gap, named rather than hidden: an author who COMMITS the change
+    # first and then attests against the new HEAD still satisfies this
+    # measurement. What stands against that is the independent replayer plus the
+    # convention that every commit names its bead. This check does not close it.
+    param([string] $RepositoryRoot, [string] $BeadId, [string[]] $Lines)
+
+    $chain = Test-GatecraftAttestationChain -Receipt $Lines
+    if ($chain.Decision -cne 'pass') {
+        $codes = @($chain.Reasons) -join ', '
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-chain-invalid'; Detail = "Attestation validation found $(@($chain.Errors).Count) issue(s): $codes" }
+    }
+
+    $attest = @($chain.Receipts | Where-Object { $_.Type -ceq 'ATTEST' })[0]
+    $baseCommit = Get-GatecraftField -Receipt $attest -Name 'base_commit'
+
+    $head = & git -C $RepositoryRoot rev-parse HEAD 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-repository-unreadable'; Detail = "Could not resolve HEAD in $RepositoryRoot." }
+    }
+    $head = "$head".Trim()
+    if ($head -cne $baseCommit) {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-repository-changed'; Detail = "HEAD is $head but the attestation declares base_commit=$baseCommit. A bead whose work landed in the repository must close through verification/v2." }
+    }
+
+
+    # Closes the commit-first bypass named in review round 1 finding 1 and
+    # narrowed again in round 2 finding 1 (codex/lavoro). Three conditions,
+    # because the first two alone were each defeatable:
+    #   - the upstream must be a real remote-tracking ref. A branch can be
+    #     configured to track ITSELF (branch.<name>.remote=.), which made
+    #     merge-base --is-ancestor trivially true against a ref the attester
+    #     controls;
+    #   - HEAD must be contained in it, so nothing sits unpublished locally;
+    #   - and no commit reachable from HEAD may name the bead, so pushing the
+    #     work first (the remaining round-1 escape) no longer launders it.
+    # What is left is not a shortcut but deliberate falsification: publishing
+    # the change AND omitting its bead id from the commit message.
+    $upstreamRef = & git -C $RepositoryRoot rev-parse --symbolic-full-name '@{u}' 2>$null
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace("$upstreamRef")) {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-upstream-missing'; Detail = 'The current branch has no upstream, so enforce-gate cannot establish that nothing was added locally. A no-artifact bead closes only on a tracked branch.' }
+    }
+    $upstreamRef = "$upstreamRef".Trim()
+    if ($upstreamRef -notmatch '^refs/remotes/.') {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-upstream-not-remote'; Detail = "The upstream $upstreamRef is not a remote-tracking ref, so it proves nothing about what was published: a branch tracking itself is a ref the attester controls." }
+    }
+    # The anchor pinned when the bead was claimed is what lets this gate speak
+    # about the WINDOW rather than only the endpoint. Review round 5
+    # (codex/lavoro) reached the light path with an ordinary unlabelled commit:
+    # every other condition looks at close time, and close-time state cannot
+    # tell "added nothing" apart from "added something nobody labelled". This
+    # repository proves the failure is not adversarial -- main carries five
+    # commits with no bead id, which is why gatecraft-m54.6 exists.
+    $open = @($chain.Receipts | Where-Object { $_.Type -ceq 'ATTEST_OPEN' })[0]
+    $openBead = Get-GatecraftField -Receipt $open -Name 'bead'
+    $anchor = Get-GatecraftField -Receipt $open -Name 'anchor_commit'
+    if ($BeadId -and $BeadId -cne $openBead) {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-bead-mismatch'; Detail = "The chain was opened for $openBead but this close is for $BeadId." }
+    }
+    & git -C $RepositoryRoot cat-file -e "$anchor^{commit}" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-anchor-unreachable'; Detail = "The anchor commit $anchor is not present in this repository, so the window this bead spans cannot be established." }
+    }
+    & git -C $RepositoryRoot merge-base --is-ancestor $anchor HEAD 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-anchor-not-ancestor'; Detail = "The anchor commit $anchor is not an ancestor of HEAD, so it does not describe the history this close is claiming about." }
+    }
+    # Every commit that landed while this bead was open must name SOME bead of
+    # this project. Other beads' work is therefore fine; an unlabelled commit is
+    # not, and it blocks the light path until somebody accounts for it.
+    # A bead id with no project prefix leaves nothing to attribute commits by.
+    # Deriving "id-" from it would silently treat every commit in the window as
+    # unlabelled, which looks like a strict check and is really an accident
+    # (review round 6, codex/lavoro). Refuse explicitly instead.
+    if ($openBead -cnotmatch '-') {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-bead-prefix-underivable'; Detail = "No project prefix can be derived from bead id $openBead, so commits in the window cannot be attributed and this close cannot be decided." }
+    }
+    $beadPrefix = ($openBead -split '-', 2)[0] + '-'
+    $labelPattern = '(?<![A-Za-z0-9._-])' + [regex]::Escape($beadPrefix) + '[A-Za-z0-9][A-Za-z0-9._-]*'
+    $window = & git -C $RepositoryRoot log --format=%H%x1f%B%x1e "$anchor..HEAD" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-anchor-unreachable'; Detail = "Could not read the commit window $anchor..HEAD." }
+    }
+    foreach ($record in (($window -join "`n") -split "`u{1e}")) {
+        $parts = $record -split "`u{1f}", 2
+        if ($parts.Count -ne 2) { continue }
+        if ($parts[1] -notmatch $labelPattern) {
+            return [pscustomobject]@{ Ok = $false; Code = 'attestation-unlabelled-commit'; Detail = "Commit $($parts[0].Trim()) landed while $openBead was open and names no $beadPrefix bead. A no-artifact close cannot be decided while unattributed work sits in its window." }
+        }
+    }
+
+    # Ask the REMOTE, not the local cache. refs/remotes/... is an ordinary local
+    # ref that git update-ref rewrites without contacting anything, and review
+    # round 3 (codex/lavoro) measured exactly that: advancing the tracking ref
+    # to an unpushed commit made the previous containment check return ok. The
+    # only thing that establishes what was published is the remote itself.
+    # This is fail-closed by design: if the remote cannot be reached or its tip
+    # is not present locally, the close is refused rather than decided on a
+    # cache the attester can rewrite.
+    $localBranch = ("$(& git -C $RepositoryRoot rev-parse --abbrev-ref HEAD 2>$null)").Trim()
+    $remoteName = ("$(& git -C $RepositoryRoot config --get "branch.$localBranch.remote" 2>$null)").Trim()
+    $mergeRef = ("$(& git -C $RepositoryRoot config --get "branch.$localBranch.merge" 2>$null)").Trim()
+    $remoteUrl = ("$(& git -C $RepositoryRoot remote get-url $remoteName 2>$null)").Trim()
+    if (-not $remoteName -or -not $mergeRef) {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-upstream-missing'; Detail = "Branch $localBranch has no resolvable remote and merge ref, so what it published cannot be established." }
+    }
+    $lsRemote = & git -C $RepositoryRoot ls-remote --exit-code $remoteName $mergeRef 2>$null
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($lsRemote -join "`n"))) {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-remote-unreachable'; Detail = "Could not read $mergeRef from remote $remoteName. A no-artifact bead is refused rather than decided on the local remote-tracking cache, which any local write can rewrite." }
+    }
+    $remoteLines = @(($lsRemote -join "`n") -split "`n" | Where-Object { $_.Trim() })
+    if ($remoteLines.Count -ne 1) {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-remote-ambiguous'; Detail = "Remote $remoteName returned $($remoteLines.Count) refs for $mergeRef; containment must be decided against exactly one tip, never the first of several." }
+    }
+    $remoteSha = (($remoteLines[0] -split '\s+')[0]).Trim()
+    & git -C $RepositoryRoot cat-file -e "$remoteSha^{commit}" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-remote-unfetched'; Detail = "Remote $remoteName has $mergeRef at $remoteSha, which is not present locally. Fetch before closing so containment can be decided against what the remote actually holds." }
+    }
+    & git -C $RepositoryRoot merge-base --is-ancestor HEAD $remoteSha 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-repository-changed'; Detail = "HEAD is not contained in $remoteName/$mergeRef at $remoteSha, so the branch carries commits the remote has never seen and this bead cannot claim to have produced no artifact." }
+    }
+    if ($BeadId) {
+        $named = & git -C $RepositoryRoot log --fixed-strings --grep=$BeadId --format=%H%x1f%B%x1e HEAD 2>$null
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($named -join "`n"))) {
+            # git --grep is a substring match, so asking about gatecraft-m54.9
+            # would also hit a commit naming gatecraft-m54.90 and refuse a bead
+            # that never landed anything. git narrows the candidates; a real
+            # word boundary decides. Erring here is fail-closed either way, but
+            # a gate that refuses the wrong bead teaches people to bypass it.
+            $pattern = '(?<![A-Za-z0-9._-])' + [regex]::Escape($BeadId) + '(?![A-Za-z0-9._-])'
+            foreach ($record in (($named -join "`n") -split "`u{1e}")) {
+                $parts = $record -split "`u{1f}", 2
+                if ($parts.Count -eq 2 -and $parts[1] -match $pattern) {
+                    return [pscustomobject]@{ Ok = $false; Code = 'attestation-bead-has-commits'; Detail = "Commit $($parts[0].Trim()) names $BeadId, so this bead did land work in the repository and must close through verification/v2." }
+                }
+            }
+        }
+    }
+    $status = @(& git -C $RepositoryRoot status --porcelain 2>$null)
+    if ($LASTEXITCODE -ne 0) {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-repository-unreadable'; Detail = "Could not read the working tree status in $RepositoryRoot." }
+    }
+    if ($status.Count -gt 0) {
+        return [pscustomobject]@{ Ok = $false; Code = 'attestation-repository-changed'; Detail = "The working tree carries $($status.Count) uncommitted change(s); a no-artifact bead must leave it clean." }
+    }
+
+    # This gate establishes containment against THE REMOTE THIS REPOSITORY IS
+    # CONFIGURED TO USE. It cannot vouch for that remote's identity, and it
+    # deliberately does not try: an actor who can rewrite .git/config can
+    # rewrite this script too, so a URL allowlist here would be theatre
+    # (review round 4, codex/lavoro). What it can do is refuse to be silent
+    # about it -- the pass names the remote and tip it trusted, so the
+    # evidence recorded on the bead shows a human which endpoint decided it.
+    return [pscustomobject]@{ Ok = $true; Code = 'ok'; Detail = "containment decided against remote $remoteName ($remoteUrl) at $remoteSha" }
+}
+
 function Invoke-CheckClose {
     param([string] $RepositoryRoot, [string] $BeadId, [string] $ReceiptFile, [string] $BaselineId)
 
@@ -272,6 +449,17 @@ function Invoke-CheckClose {
 
     $linesResult = Get-ReceiptLinesForCheck -BeadId $BeadId -ReceiptFile $ReceiptFile -RepositoryRoot $RepositoryRoot
     if (-not $linesResult.Ok) { return $linesResult }
+
+    # attestation/v1 (gatecraft-m54.9) vs verification/v2: decide by what the
+    # receipts actually are, never guess, and never fall back to whichever chain
+    # happens to validate.
+    $attestationLines = @($linesResult.Value | Where-Object { $_ -match '^(?:ATTEST_REPLAY|ATTEST_OPEN|ATTEST)\s' })
+    if ($attestationLines.Count -gt 0) {
+        if ($attestationLines.Count -ne @($linesResult.Value).Count) {
+            return [pscustomobject]@{ Ok = $false; Code = 'attestation-chain-mixed'; Detail = 'The bead carries both attestation/v1 and verification/v2 records. One bead closes through exactly one chain.' }
+        }
+        return Invoke-CheckCloseAttestation -RepositoryRoot $RepositoryRoot -BeadId $BeadId -Lines $linesResult.Value
+    }
 
     $baselines = [Collections.Generic.List[object]]::new()
     for ($i = 0; $i -lt $linesResult.Value.Count; $i++) {
