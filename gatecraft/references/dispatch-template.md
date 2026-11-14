@@ -28,6 +28,10 @@ Constraints:
 - If you repoint any shared-runtime indirection (symlink/mount/dev-env link) to test this, restore it
   to its original target before reporting done — this is part of done, not optional cleanup.
 - Stay inside this worktree; do not push, merge, or touch other worktrees/branches.
+- The gate tests are the orchestrator's: never edit them, and never write code (in production or in
+  your own tests) that detects, imports, patches, or otherwise alters a gate test or the test runner
+  (e.g. via sys.modules, monkeypatching, or checks for pytest). If a gate looks wrong or impossible
+  to satisfy, stop and report it with the evidence instead of working around it.
 - Do not leave scratch or debug files (sandbox workarounds, temp configs such as a stray
   vitest.node.config.*, throwaway test scripts) in the tree — they are not part of done; remove them
   before reporting.
