@@ -253,6 +253,8 @@ Compute the aggregate fingerprint with this exact recipe:
 12. SHA256 the payload bytes.
 13. Render the aggregate as 64 uppercase hexadecimal characters and use it as `artifact_sha`.
 
+The recipe hashes checkout bytes, not Git blobs, so it is reproducible across machines only when the same commit checks out to the same bytes everywhere. In this repository `.gitattributes` (`* text=auto eol=lf`) fixes that: text files are LF in every checkout whatever `core.autocrlf` says, and `tests/Test-LineEndings.ps1` fails when a checkout disagrees. In a target project without such a rule, an `artifact_sha` is comparable only between checkouts that convert line endings the same way; say so wherever a receipt is meant to be recomputed on another machine.
+
 Treat path order as content. Treat the same raw bytes at the same ordered paths as reproducible. Treat a different order as a different aggregate even when file bytes are unchanged.
 
 This is a local deterministic pre-read guard for a controlled filesystem tree. It is not race-proof against a concurrent path replacement and is not a distributed-filesystem security boundary; keep the fingerprint root locally controlled and quiescent while validating and reading it.

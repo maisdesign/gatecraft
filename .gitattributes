@@ -1,0 +1,5 @@
+# One line-ending rule for every machine: text files are LF in the repository AND in the checkout,
+# whatever core.autocrlf says. An artifact fingerprint (references/receipt-protocol.md) hashes the raw
+# checkout bytes, so a checkout that converts line endings produces a different artifact_sha for the
+# same commit; and a POSIX shell cannot run a .sh wrapper checked out with CRLF.
+* text=auto eol=lf
