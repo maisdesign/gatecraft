@@ -318,7 +318,10 @@ server.listen(port, host);
     # case-insensitive one would both fail here, while ordinal first-seen dedup keeps z, A, a.
     $orderCatalog = Test-GatecraftOmniRouteEndpoint -Request { param($Uri, $Timeout) [pscustomobject]@{ data = @([pscustomobject]@{ id = 'z' }, [pscustomobject]@{ id = 'A' }, [pscustomobject]@{ id = 'z' }, [pscustomobject]@{ id = 'a' }) } }
     Assert-Equal $orderCatalog.ProbeState 'ready' 'A catalog with a repeated ID among distinct ones must stay ready.'
-    Assert-Equal (@($orderCatalog.ModelIds) -join ',') 'z,A,a' 'Deduplication must be ordinal (case-sensitive) and keep first-seen order, not sort.'
+    # Assert-Equal compares with -ne, which is case-insensitive in PowerShell and would accept
+    # z,a,A; this one must be an ordinal comparison.
+    $orderJoined = @($orderCatalog.ModelIds) -join ','
+    if (-not [string]::Equals($orderJoined, 'z,A,a', [StringComparison]::Ordinal)) { throw "Deduplication must be ordinal (case-sensitive) and keep first-seen order, not sort. Expected 'z,A,a', got '$orderJoined'." }
     $unreachable = Test-GatecraftOmniRouteEndpoint -Request { param($Uri, $Timeout) throw [System.Net.Http.HttpRequestException]::new('offline') }
     Assert-Equal $unreachable.ProbeState 'unreachable' 'Transport failures must remain distinct from invalid catalogs.'
 
