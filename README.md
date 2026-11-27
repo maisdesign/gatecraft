@@ -99,8 +99,8 @@ if (Test-Path -LiteralPath $dest) {
 } else {
     git clone https://github.com/maisdesign/gatecraft.git "$HOME\src\gatecraft"
     if ($LASTEXITCODE -eq 0) {
-        New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
-        New-Item -ItemType Junction -Path $dest -Target "$HOME\src\gatecraft\gatecraft" | Out-Null
+        New-Item -ItemType Directory -Force "$HOME\.claude\skills" -ErrorAction Stop | Out-Null
+        New-Item -ItemType Junction -Path $dest -Target "$HOME\src\gatecraft\gatecraft" -ErrorAction Stop | Out-Null
         pwsh -NoLogo -NoProfile -File "$dest\scripts\check-update.ps1"
     } else {
         "STOP: git clone failed. Nothing was linked."
@@ -250,8 +250,8 @@ if (Test-Path -LiteralPath $dest) {
 } else {
     git clone https://github.com/maisdesign/gatecraft.git "$HOME\src\gatecraft"
     if ($LASTEXITCODE -eq 0) {
-        New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
-        New-Item -ItemType Junction -Path $dest -Target "$HOME\src\gatecraft\gatecraft" | Out-Null
+        New-Item -ItemType Directory -Force "$HOME\.claude\skills" -ErrorAction Stop | Out-Null
+        New-Item -ItemType Junction -Path $dest -Target "$HOME\src\gatecraft\gatecraft" -ErrorAction Stop | Out-Null
         pwsh -NoLogo -NoProfile -File "$dest\scripts\check-update.ps1"
     } else {
         "STOP: git clone failed. Nothing was linked."

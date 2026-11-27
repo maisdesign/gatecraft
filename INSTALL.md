@@ -47,7 +47,8 @@ without asking me first; stop and tell me whenever a step does not go as describ
 Clone, link, check. The link is what lets the skill tell you when a newer version exists; a copied
 folder cannot (see [Plain copy](#plain-copy-not-recommended)). Each block first looks at the place the
 link will go and stops, changing nothing, when something is already there: linking on top of an
-existing folder would silently leave the old one in use.
+existing folder would silently leave the old one in use. Paste each block whole; the PowerShell
+blocks are written so that they also work when pasted one line at a time.
 
 **Windows (PowerShell 7):**
 
@@ -58,8 +59,8 @@ if (Test-Path -LiteralPath $dest) {
 } else {
     git clone https://github.com/maisdesign/gatecraft.git "$HOME\src\gatecraft"
     if ($LASTEXITCODE -eq 0) {
-        New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
-        New-Item -ItemType Junction -Path $dest -Target "$HOME\src\gatecraft\gatecraft" | Out-Null
+        New-Item -ItemType Directory -Force "$HOME\.claude\skills" -ErrorAction Stop | Out-Null
+        New-Item -ItemType Junction -Path $dest -Target "$HOME\src\gatecraft\gatecraft" -ErrorAction Stop | Out-Null
         pwsh -NoLogo -NoProfile -File "$dest\scripts\check-update.ps1"
     } else {
         "STOP: git clone failed. Nothing was linked."
@@ -99,8 +100,11 @@ profile once ran a version several weeks old for days).
 
 ```powershell
 $dest = "<config-dir>\skills\gatecraft"
-if (Test-Path -LiteralPath $dest) { "STOP: $dest already exists. Nothing was changed." }
-else { New-Item -ItemType Junction -Path $dest -Target "$HOME\src\gatecraft\gatecraft" | Out-Null }
+if (Test-Path -LiteralPath $dest) {
+    "STOP: $dest already exists. Nothing was changed."
+} else {
+    New-Item -ItemType Junction -Path $dest -Target "$HOME\src\gatecraft\gatecraft" -ErrorAction Stop | Out-Null
+}
 ```
 
 ```sh
@@ -118,8 +122,11 @@ Do not delete it: an existing `gatecraft` entry may be a copy you (or an earlier
 
   ```powershell
   $keep = "$HOME\gatecraft-skill-before-link"
-  if (Test-Path -LiteralPath $keep) { "STOP: $keep already exists, choose another name." }
-  else { Move-Item -LiteralPath "$HOME\.claude\skills\gatecraft" -Destination $keep }
+  if (Test-Path -LiteralPath $keep) {
+      "STOP: $keep already exists, choose another name."
+  } else {
+      Move-Item -LiteralPath "$HOME\.claude\skills\gatecraft" -Destination $keep -ErrorAction Stop
+  }
   ```
 
   ```sh
