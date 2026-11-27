@@ -5,6 +5,15 @@ Set-StrictMode -Version Latest
 # The PowerShell running this gate, by its real path: not whatever `pwsh` resolves to on PATH, which
 # may be absent, another installation, or a Microsoft Store execution alias.
 $currentPwsh = (Get-Process -Id $PID).Path
+# This gate starts child PowerShell processes through that path, so it must itself run in the
+# PowerShell 7 executable (`pwsh -NoProfile -File`, as Test-All does). Inside a program that embeds
+# PowerShell the path is the embedding host, which does not accept PowerShell arguments: say so
+# now instead of failing later with an unrelated error.
+if ([string]::IsNullOrWhiteSpace($currentPwsh) -or [IO.Path]::GetFileNameWithoutExtension($currentPwsh) -ine 'pwsh') {
+    $hostName = if ([string]::IsNullOrWhiteSpace($currentPwsh)) { '(unknown)' } else { [IO.Path]::GetFileName($currentPwsh) }
+    [Console]::Error.WriteLine("OmniRoute gate failed: run it with 'pwsh -NoProfile -File <this file>'; the current host is '$hostName', not the PowerShell 7 executable.")
+    exit 1
+}
 $ErrorActionPreference = 'Stop'
 $module = Join-Path $PSScriptRoot '../scripts/OmniRoute.psm1'
 Import-Module $module -Force
