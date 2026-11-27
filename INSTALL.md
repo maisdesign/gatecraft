@@ -45,15 +45,26 @@ without asking me first; stop and tell me whenever a step does not go as describ
 ## Do it by hand
 
 Clone, link, check. The link is what lets the skill tell you when a newer version exists; a copied
-folder cannot (see [Plain copy](#plain-copy-not-recommended)).
+folder cannot (see [Plain copy](#plain-copy-not-recommended)). Each block first looks at the place the
+link will go and stops, changing nothing, when something is already there: linking on top of an
+existing folder would silently leave the old one in use.
 
 **Windows (PowerShell 7):**
 
 ```powershell
-git clone https://github.com/maisdesign/gatecraft.git "$HOME\src\gatecraft"
-New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
-New-Item -ItemType Junction -Path "$HOME\.claude\skills\gatecraft" -Target "$HOME\src\gatecraft\gatecraft"
-pwsh -NoLogo -NoProfile -File "$HOME\.claude\skills\gatecraft\scripts\check-update.ps1"
+$dest = "$HOME\.claude\skills\gatecraft"
+if (Test-Path -LiteralPath $dest) {
+    "STOP: $dest already exists. Nothing was changed."
+} else {
+    git clone https://github.com/maisdesign/gatecraft.git "$HOME\src\gatecraft"
+    if ($LASTEXITCODE -eq 0) {
+        New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
+        New-Item -ItemType Junction -Path $dest -Target "$HOME\src\gatecraft\gatecraft" | Out-Null
+        pwsh -NoLogo -NoProfile -File "$dest\scripts\check-update.ps1"
+    } else {
+        "STOP: git clone failed. Nothing was linked."
+    }
+}
 ```
 
 A junction needs no administrator rights.
@@ -61,13 +72,20 @@ A junction needs no administrator rights.
 **Linux and macOS:**
 
 ```sh
-git clone https://github.com/maisdesign/gatecraft.git "$HOME/src/gatecraft"
-mkdir -p "$HOME/.claude/skills"
-ln -s "$HOME/src/gatecraft/gatecraft" "$HOME/.claude/skills/gatecraft"
-pwsh -NoLogo -NoProfile -File "$HOME/.claude/skills/gatecraft/scripts/check-update.ps1"
+dest="$HOME/.claude/skills/gatecraft"
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+  echo "STOP: $dest already exists. Nothing was changed."
+elif git clone https://github.com/maisdesign/gatecraft.git "$HOME/src/gatecraft"; then
+  mkdir -p "$HOME/.claude/skills" &&
+  ln -s "$HOME/src/gatecraft/gatecraft" "$dest" &&
+  pwsh -NoLogo -NoProfile -File "$dest/scripts/check-update.ps1"
+else
+  echo "STOP: git clone failed. Nothing was linked."
+fi
 ```
 
-The last command prints one JSON line; `"status":"up-to-date"` means the link works and the clone is
+If a block answers `STOP`, see [If something is already there](#if-something-is-already-there).
+Otherwise the last command prints one JSON line; `"status":"up-to-date"` means the link works and the clone is
 current. Then restart any open agent session (skills are loaded at startup) and type `/gatecraft`
 inside a project.
 
@@ -80,20 +98,43 @@ the same clone**; do not give each one a copy, because copies drift apart withou
 profile once ran a version several weeks old for days).
 
 ```powershell
-New-Item -ItemType Junction -Path "<config-dir>\skills\gatecraft" -Target "$HOME\src\gatecraft\gatecraft"
+$dest = "<config-dir>\skills\gatecraft"
+if (Test-Path -LiteralPath $dest) { "STOP: $dest already exists. Nothing was changed." }
+else { New-Item -ItemType Junction -Path $dest -Target "$HOME\src\gatecraft\gatecraft" | Out-Null }
 ```
 
 ```sh
-ln -s "$HOME/src/gatecraft/gatecraft" "<config-dir>/skills/gatecraft"
+dest="<config-dir>/skills/gatecraft"
+if [ -e "$dest" ] || [ -L "$dest" ]; then echo "STOP: $dest already exists. Nothing was changed."
+else ln -s "$HOME/src/gatecraft/gatecraft" "$dest"; fi
 ```
 
-If a profile already holds a real copy of the skill, remove that copy before creating the link.
+### If something is already there
+
+Do not delete it: an existing `gatecraft` entry may be a copy you (or an earlier install) changed, and it may be the only place those changes exist.
+
+- **It is a link** (`Get-Item <path> | Select-Object LinkType,Target` on Windows, `ls -l <path>` elsewhere): it already points at some clone. Decide which clone you want to keep; removing a link (`(Get-Item <path>).Delete()` on Windows, `rm <path>` elsewhere) never touches the folder it points at.
+- **It is a real folder:** move it out of the skills folder under a name that is free, then run the block again. Check the new name first, because moving onto an existing folder puts the old copy *inside* it:
+
+  ```powershell
+  $keep = "$HOME\gatecraft-skill-before-link"
+  if (Test-Path -LiteralPath $keep) { "STOP: $keep already exists, choose another name." }
+  else { Move-Item -LiteralPath "$HOME\.claude\skills\gatecraft" -Destination $keep }
+  ```
+
+  ```sh
+  keep="$HOME/gatecraft-skill-before-link"
+  if [ -e "$keep" ] || [ -L "$keep" ]; then echo "STOP: $keep already exists, choose another name."
+  else mv "$HOME/.claude/skills/gatecraft" "$keep"; fi
+  ```
+
+  Compare the kept folder with the clone (`git diff --no-index <kept> <clone>/gatecraft`) and delete it only once you know it holds nothing of yours.
 
 ### Plain copy (not recommended)
 
 Copying the whole `gatecraft/` folder (not `SKILL.md` alone) into the skills folder also works, and
 is the only option where Git is not available. A copy cannot know it is old: the update check
-answers `not-a-checkout`, and `tests/Test-All.ps1` is meant to run inside a clone, not inside a
+answers `not-a-checkout` (or `git-missing` when Git is not installed), and `tests/Test-All.ps1` is meant to run inside a clone, not inside a
 copy. Replace a copy with a link as soon as you can.
 
 ### Working on the skill itself

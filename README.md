@@ -52,7 +52,7 @@ Require every orchestrator candidate, regardless of vendor, to pass bootstrap sm
 ### Repository layout
 
 ~~~text
-gatecraft/                       # the installable unit — copy this whole folder
+gatecraft/                       # the installable unit — link this folder into the skills folder
 ├─ SKILL.md                      # core protocol, inline safety invariants, contract routing
 ├─ references/
 │  ├─ execution-contract.md      # normative GC-0.0…GC-1.12 records
@@ -93,18 +93,35 @@ INSTALL.md                       # install by clone + link, per system; agent in
 You need Git and PowerShell 7 (`pwsh`). Clone this repository, then make your agent's skills folder point at the `gatecraft/` folder inside the clone — a junction on Windows, a symbolic link on Linux and macOS:
 
 ~~~powershell
-git clone https://github.com/maisdesign/gatecraft.git "$HOME\src\gatecraft"
-New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
-New-Item -ItemType Junction -Path "$HOME\.claude\skills\gatecraft" -Target "$HOME\src\gatecraft\gatecraft"
+$dest = "$HOME\.claude\skills\gatecraft"
+if (Test-Path -LiteralPath $dest) {
+    "STOP: $dest already exists. Nothing was changed."
+} else {
+    git clone https://github.com/maisdesign/gatecraft.git "$HOME\src\gatecraft"
+    if ($LASTEXITCODE -eq 0) {
+        New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
+        New-Item -ItemType Junction -Path $dest -Target "$HOME\src\gatecraft\gatecraft" | Out-Null
+        pwsh -NoLogo -NoProfile -File "$dest\scripts\check-update.ps1"
+    } else {
+        "STOP: git clone failed. Nothing was linked."
+    }
+}
 ~~~
 
 ~~~sh
-git clone https://github.com/maisdesign/gatecraft.git "$HOME/src/gatecraft"
-mkdir -p "$HOME/.claude/skills"
-ln -s "$HOME/src/gatecraft/gatecraft" "$HOME/.claude/skills/gatecraft"
+dest="$HOME/.claude/skills/gatecraft"
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+  echo "STOP: $dest already exists. Nothing was changed."
+elif git clone https://github.com/maisdesign/gatecraft.git "$HOME/src/gatecraft"; then
+  mkdir -p "$HOME/.claude/skills" &&
+  ln -s "$HOME/src/gatecraft/gatecraft" "$dest" &&
+  pwsh -NoLogo -NoProfile -File "$dest/scripts/check-update.ps1"
+else
+  echo "STOP: git clone failed. Nothing was linked."
+fi
 ~~~
 
-Restart open sessions. The folder name *is* the command. Link rather than copy: a copied folder cannot tell you when it is out of date.
+Each block stops without changing anything if a `gatecraft` entry is already in the skills folder; [INSTALL.md](INSTALL.md#if-something-is-already-there) says what to do then. `"status":"up-to-date"` in the last line of output means it worked. Restart open sessions. The folder name *is* the command. Link rather than copy: a copied folder cannot tell you when it is out of date.
 
 👉 **[INSTALL.md](INSTALL.md)** has the full instructions, several-profile setups, and a prompt you can paste into your agent to have it do the installation. Windows is the exercised platform; the Linux and macOS commands have not been run by the maintainers yet.
 
@@ -186,7 +203,7 @@ Richiedi a ogni candidato orchestratore, indipendentemente dal vendor, di supera
 ### Struttura del repository
 
 ~~~text
-gatecraft/                       # l'unità installabile — copia l'intera cartella
+gatecraft/                       # l'unità installabile — collega questa cartella nelle skill
 ├─ SKILL.md                      # protocollo core, invarianti inline, routing al contratto
 ├─ references/
 │  ├─ execution-contract.md      # record normativi GC-0.0…GC-1.12
@@ -227,18 +244,35 @@ INSTALL.md                       # installazione con clone + collegamento; promp
 Servono Git e PowerShell 7 (`pwsh`). Clona questo repository, poi fai puntare la cartella delle skill del tuo agente alla cartella `gatecraft/` dentro il clone — una junction su Windows, un collegamento simbolico su Linux e macOS:
 
 ~~~powershell
-git clone https://github.com/maisdesign/gatecraft.git "$HOME\src\gatecraft"
-New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
-New-Item -ItemType Junction -Path "$HOME\.claude\skills\gatecraft" -Target "$HOME\src\gatecraft\gatecraft"
+$dest = "$HOME\.claude\skills\gatecraft"
+if (Test-Path -LiteralPath $dest) {
+    "STOP: $dest already exists. Nothing was changed."
+} else {
+    git clone https://github.com/maisdesign/gatecraft.git "$HOME\src\gatecraft"
+    if ($LASTEXITCODE -eq 0) {
+        New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
+        New-Item -ItemType Junction -Path $dest -Target "$HOME\src\gatecraft\gatecraft" | Out-Null
+        pwsh -NoLogo -NoProfile -File "$dest\scripts\check-update.ps1"
+    } else {
+        "STOP: git clone failed. Nothing was linked."
+    }
+}
 ~~~
 
 ~~~sh
-git clone https://github.com/maisdesign/gatecraft.git "$HOME/src/gatecraft"
-mkdir -p "$HOME/.claude/skills"
-ln -s "$HOME/src/gatecraft/gatecraft" "$HOME/.claude/skills/gatecraft"
+dest="$HOME/.claude/skills/gatecraft"
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+  echo "STOP: $dest already exists. Nothing was changed."
+elif git clone https://github.com/maisdesign/gatecraft.git "$HOME/src/gatecraft"; then
+  mkdir -p "$HOME/.claude/skills" &&
+  ln -s "$HOME/src/gatecraft/gatecraft" "$dest" &&
+  pwsh -NoLogo -NoProfile -File "$dest/scripts/check-update.ps1"
+else
+  echo "STOP: git clone failed. Nothing was linked."
+fi
 ~~~
 
-Riavvia le sessioni aperte. Il nome della cartella *è* il comando. Collega, non copiare: una cartella copiata non può dirti quando è vecchia.
+Ogni blocco si ferma senza cambiare nulla se nella cartella delle skill c'è già una voce `gatecraft`; [INSTALL.md](INSTALL.md#if-something-is-already-there) dice cosa fare in quel caso. `"status":"up-to-date"` nell'ultima riga dell'output significa che ha funzionato. Riavvia le sessioni aperte. Il nome della cartella *è* il comando. Collega, non copiare: una cartella copiata non può dirti quando è vecchia.
 
 👉 **[INSTALL.md](INSTALL.md)** contiene le istruzioni complete, il caso con più profili e un prompt da incollare nel tuo agente per fargli fare l'installazione. La piattaforma provata è Windows; i comandi per Linux e macOS non sono ancora stati eseguiti dai manutentori.
 
