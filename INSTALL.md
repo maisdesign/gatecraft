@@ -49,6 +49,56 @@ session is running current instructions, especially right after cloning fresh or
 - First invocation on a project: Step 0 (bootstrap discovery) runs; it assumes nothing from a
   previous machine — profiles, paths, and roles are rediscovered and reconfirmed.
 
+## Updating
+
+Nothing updates the skill automatically, and a plain copy can never tell it is stale. To see where
+an installed skill stands, run the read-only check from the folder the profile actually loads:
+
+```powershell
+pwsh -NoLogo -NoProfile -File "$HOME\.claude\skills\gatecraft\scripts\check-update.ps1"
+```
+
+It prints one JSON line. `status` is one of:
+
+- `up-to-date`;
+- `behind` — with the missing commit subjects, the new dated changelog entries and the exact
+  `update_command`;
+- `ahead` or `diverged` — the checkout has local commits, so no fast-forward is offered;
+- `not-a-checkout` — a plain copy, or a copy committed inside another repository: replace it with
+  a junction to a clone, see above;
+- `no-upstream`, `git-missing`, `incomplete-history` (a shallow clone, or no shared history) or
+  `fetch-failed` (offline, or the remote did not answer) — the check could not tell.
+
+It writes nothing into the checkout — no pull, no ref, no index refresh: the upstream branch is
+downloaded into a temporary folder and compared there. Hooks, fsmonitor, filters, credential
+helpers and fetch settings configured in the checkout itself are not used; your own global Git and
+SSH setup is used as it is, so a remote that needs checkout-local credentials reports
+`fetch-failed`. Only the https, http, ssh, git and file transports are used, whatever the
+environment allows. It does not look at uncommitted work in the checkout: a fast-forward-only pull
+normally stops by itself if local changes are in the way (unless your Git is configured to
+autostash). `update_command` is written for PowerShell or a POSIX shell, not `cmd.exe`. Removing
+the temporary folder is best effort: a killed check, or a file still locked on Windows, can leave
+a `gatecraft-update-check-*` folder in the temp directory, safe to delete.
+Gatecraft runs the same check at the start of every orchestration session (Step 0.2) and reports
+the result; it does not update itself.
+
+To update, run this between sessions, in the git clone the junctions point at:
+
+```powershell
+git -C "<path-to-git-checkout>" pull --ff-only
+```
+
+Sessions already running keep the text they loaded; restart them to pick up the new version. Read
+the new entries in `gatecraft/references/changelog.md` to see what changed and why.
+
+`tools/update-skill.ps1` is an optional unattended alternative for a clone you do not edit by hand.
+Scheduled by you (for example a daily Windows scheduled task running it with `pwsh`), it
+fast-forwards the checkout only when it is on branch `main` tracking `origin/main`, has no local
+commits and no local or untracked files; anything else is logged as skipped. It logs to
+`.gatecraft/update-skill.log` in the clone and exits 1 when a Git step fails. Nothing schedules it
+for you, and it pulls without asking — use it only where a silent update between sessions is what
+you want.
+
 ## Prerequisites on the new machine
 
 git, at least one CLI coding agent, a real shell. `bd` (beads) and the multi-profile tooling are
