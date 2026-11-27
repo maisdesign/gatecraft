@@ -85,19 +85,28 @@ gatecraft/                       # the installable unit — copy this whole fold
    ├─ Test-OmniRoute.ps1         # optional-gateway policy, discovery, and consent gate
    ├─ Test-All.ps1               # fail-fast integrated runner for every Gatecraft gate
    └─ Test-ProtocolContract.ps1  # dependency-free protocol acceptance gate
-INSTALL.md                       # single- and multi-profile install instructions
+INSTALL.md                       # install by clone + link, per system; agent install prompt
 ~~~
 
 ### Install (short version)
 
-Copy the **whole `gatecraft/` folder** (not just `SKILL.md`) into either:
+You need Git and PowerShell 7 (`pwsh`). Clone this repository, then make your agent's skills folder point at the `gatecraft/` folder inside the clone — a junction on Windows, a symbolic link on Linux and macOS:
 
-- `~/.claude/skills/` — available in every project on the machine, or
-- `<repo>/.claude/skills/` — committed for everyone who clones the repo.
+~~~powershell
+git clone https://github.com/maisdesign/gatecraft.git "$HOME\src\gatecraft"
+New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
+New-Item -ItemType Junction -Path "$HOME\.claude\skills\gatecraft" -Target "$HOME\src\gatecraft\gatecraft"
+~~~
 
-Restart open sessions. No alias, no second file to install — the folder name *is* the command.
+~~~sh
+git clone https://github.com/maisdesign/gatecraft.git "$HOME/src/gatecraft"
+mkdir -p "$HOME/.claude/skills"
+ln -s "$HOME/src/gatecraft/gatecraft" "$HOME/.claude/skills/gatecraft"
+~~~
 
-👉 Full instructions, including the multi-profile junction setup, are in **[INSTALL.md](INSTALL.md)**.
+Restart open sessions. The folder name *is* the command. Link rather than copy: a copied folder cannot tell you when it is out of date.
+
+👉 **[INSTALL.md](INSTALL.md)** has the full instructions, several-profile setups, and a prompt you can paste into your agent to have it do the installation. Windows is the exercised platform; the Linux and macOS commands have not been run by the maintainers yet.
 
 ### Use it
 
@@ -210,19 +219,28 @@ gatecraft/                       # l'unità installabile — copia l'intera cart
    ├─ Test-OmniRoute.ps1         # gate policy, discovery e consenso del gateway opzionale
    ├─ Test-All.ps1               # runner integrato fail-fast per tutti i gate Gatecraft
    └─ Test-ProtocolContract.ps1  # gate del protocollo senza dipendenze
-INSTALL.md                       # istruzioni di installazione mono e multi-profilo
+INSTALL.md                       # installazione con clone + collegamento; prompt per l'agente
 ~~~
 
 ### Installazione (versione breve)
 
-Copia **l'intera cartella `gatecraft/`** (non solo `SKILL.md`) in:
+Servono Git e PowerShell 7 (`pwsh`). Clona questo repository, poi fai puntare la cartella delle skill del tuo agente alla cartella `gatecraft/` dentro il clone — una junction su Windows, un collegamento simbolico su Linux e macOS:
 
-- `~/.claude/skills/` — disponibile in ogni progetto della macchina, oppure
-- `<repo>/.claude/skills/` — committata per chiunque cloni il repo.
+~~~powershell
+git clone https://github.com/maisdesign/gatecraft.git "$HOME\src\gatecraft"
+New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
+New-Item -ItemType Junction -Path "$HOME\.claude\skills\gatecraft" -Target "$HOME\src\gatecraft\gatecraft"
+~~~
 
-Riavvia le sessioni aperte. Nessun alias, nessun secondo file da installare — il nome della cartella *è* il comando.
+~~~sh
+git clone https://github.com/maisdesign/gatecraft.git "$HOME/src/gatecraft"
+mkdir -p "$HOME/.claude/skills"
+ln -s "$HOME/src/gatecraft/gatecraft" "$HOME/.claude/skills/gatecraft"
+~~~
 
-👉 Istruzioni complete, incluso il setup con junction per il multi-profilo, in **[INSTALL.md](INSTALL.md)**.
+Riavvia le sessioni aperte. Il nome della cartella *è* il comando. Collega, non copiare: una cartella copiata non può dirti quando è vecchia.
+
+👉 **[INSTALL.md](INSTALL.md)** contiene le istruzioni complete, il caso con più profili e un prompt da incollare nel tuo agente per fargli fare l'installazione. La piattaforma provata è Windows; i comandi per Linux e macOS non sono ancora stati eseguiti dai manutentori.
 
 ### Come si usa
 
