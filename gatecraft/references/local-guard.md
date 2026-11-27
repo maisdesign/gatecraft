@@ -61,6 +61,41 @@ The PID must be positive and the supplied PID/start pair must match the actual l
 
 If a headless harness cannot prove the long-lived orchestrator's exact live PID and canonical start binding, it must not invoke `acquire` or `release` with a shell, launcher, worker, inherited, guessed, or recycled PID. Persist only the sanitized local evidence `GUARD_IDENTITY status=unavailable reason=owner-binding-unprovable`, then stop before any claim, dispatch, tracker mutation, merge, close, release, or guard recovery. It must not delete or alter `holder.json`, retry against a substitute process, bypass the guard, or steal an existing holder. Resume only when the same orchestrator can supply a freshly proven live PID/start pair, or when an attended human performs the documented recovery; a harness limitation is never stale-holder evidence.
 
+### Proving the binding from a tool-call harness
+
+Some agent hosts (the Claude Code CLI is the lived case) run every shell tool call in a fresh, short-lived process. `$PID` inside such a call is that shell, not the orchestrator, and binding the guard to it would be exactly the substitute-process mistake forbidden above. The session's own long-lived process is still reachable: it is an **ancestor** of the tool shell. Walk the parent chain from inside a tool call and accept the binding only when exactly one ancestor is the agent host:
+
+```powershell
+$hostNames = @('claude')          # process name of the agent host, confirmed once by the human
+$found = @()
+$child = Get-Process -Id $PID
+while ($null -ne ($parent = $child.Parent)) {
+    if ($parent.StartTime -gt $child.StartTime) { break }   # a recycled PID is not an ancestor
+    if ($parent.ProcessName -in $hostNames) { $found += $parent }
+    $child = $parent
+}
+if ($found.Count -ne 1) {
+    'GUARD_IDENTITY status=unavailable reason=owner-binding-unprovable'
+    return
+}
+$ownerPid = $found[0].Id
+$ownerStart = $found[0].StartTime.ToUniversalTime().ToString(
+  "yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'",
+  [Globalization.CultureInfo]::InvariantCulture
+)
+```
+
+`Process.Parent` exists in PowerShell 7 on Windows, Linux and macOS, so the same lines apply wherever the guard itself can run. Pass `$ownerPid` and `$ownerStart` to `acquire`, keep the owner token with them in local state outside the repository, and reuse all three for `release` from a later tool call of the same session.
+
+This proves less than it may seem, so keep these limits:
+
+- **The host name is an input, not a discovery.** A process called `claude` is the orchestrator only if the human says so. Confirm the host process name once at bootstrap in attended mode; without that confirmation the rule above still applies and the session stops with `owner-binding-unprovable`.
+- **Exactly one match.** Zero matches means the harness detaches its tool processes or uses another host name. More than one means nested agent sessions (a worker started by an orchestrator, both the same host): the chain cannot say which one owns the guard, so stop instead of picking the nearest.
+- **Recycled PIDs.** A parent PID recorded for a dead parent can now belong to an unrelated process; an ancestor that started after its child is not an ancestor, and the walk ends there.
+- **It identifies a process, not a conversation.** If the host is restarted, the new process is a different owner: the old holder is stale and needs the attended recovery, not a silent re-acquire.
+
+Lived: on 2026-07-24 a session concluded that this binding could not be established from the Claude Code harness and, by explicit user decision, worked without the guard. On 2026-11-27 the walk above found the session process, and `acquire`, `check-merge` and `release` all worked against it across separate tool calls.
+
 Release opens and strictly validates the persisted record again, compares all three owner fields exactly, re-proves that the persisted PID/start is live, rechecks the fixed directory, and deletes only `holder.json`. A wrong token, PID, or start reports `lock-owner-mismatch` and leaves the holder byte-identical. The empty fixed guard directory is retained.
 
 ## Foreign-change baseline and sweep
