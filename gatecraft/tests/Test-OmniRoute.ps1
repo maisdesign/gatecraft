@@ -2,6 +2,9 @@
 param()
 
 Set-StrictMode -Version Latest
+# The PowerShell running this gate, by its real path: not whatever `pwsh` resolves to on PATH, which
+# may be absent, another installation, or a Microsoft Store execution alias.
+$currentPwsh = (Get-Process -Id $PID).Path
 $ErrorActionPreference = 'Stop'
 $module = Join-Path $PSScriptRoot '../scripts/OmniRoute.psm1'
 Import-Module $module -Force
@@ -29,12 +32,12 @@ Assert-True (-not (Test-GatecraftOmniRouteEndpointUri 'https://router.example.te
 Assert-True (-not (Test-GatecraftOmniRouteEndpointUri 'http://user:secret@localhost:20128')) 'Endpoint must reject embedded credentials.'
 Assert-True (-not (Test-GatecraftOmniRouteEndpointUri 'http://localhost:20128?token=secret')) 'Endpoint must reject query credentials.'
 Assert-True (-not (Test-GatecraftOmniRouteEndpointUri 'file:///tmp/omniroute')) 'Endpoint must reject non-HTTP schemes.'
-$boundedProcess = & $moduleInfo { Invoke-GatecraftOmniRouteProcess -FilePath (Get-Command pwsh).Source -Arguments @('-NoLogo', '-NoProfile', '-Command', 'Write-Output bounded') -TimeoutMilliseconds 5000 }
+$boundedProcess = & $moduleInfo { Invoke-GatecraftOmniRouteProcess -FilePath $currentPwsh -Arguments @('-NoLogo', '-NoProfile', '-Command', 'Write-Output bounded') -TimeoutMilliseconds 5000 }
 Assert-True (-not $boundedProcess.TimedOut -and $boundedProcess.ExitCode -eq 0 -and $boundedProcess.Stdout.Trim() -ceq 'bounded') 'External process wrapper must complete and drain output within its bound.'
-$timedOutProcess = & $moduleInfo { Invoke-GatecraftOmniRouteProcess -FilePath (Get-Command pwsh).Source -Arguments @('-NoLogo', '-NoProfile', '-Command', 'Start-Sleep -Seconds 5') -TimeoutMilliseconds 200 }
+$timedOutProcess = & $moduleInfo { Invoke-GatecraftOmniRouteProcess -FilePath $currentPwsh -Arguments @('-NoLogo', '-NoProfile', '-Command', 'Start-Sleep -Seconds 5') -TimeoutMilliseconds 200 }
 Assert-True ($timedOutProcess.TimedOut) 'External process wrapper must kill and return on timeout.'
 $treeReap = & $moduleInfo {
-    $pwshPath = (Get-Command pwsh).Source
+    $pwshPath = $currentPwsh
     $escapedPwshPath = $pwshPath.Replace("'", "''")
     $parentCode = @"
 `$startInfo = [Diagnostics.ProcessStartInfo]::new()
@@ -261,7 +264,9 @@ server.listen(port, host);
 
     if ($IsWindows) {
         $desktopPath = Join-Path $tempRoot 'OmniRoute.exe'
-        [IO.File]::Copy((Get-Command pwsh).Source, $desktopPath)
+        # Any real executable does: the adapter only hashes its bytes. Not pwsh itself - a Microsoft Store
+        # install exposes it as an execution alias under WindowsApps that cannot be copied.
+        [IO.File]::Copy((Join-Path ([Environment]::SystemDirectory) 'whoami.exe'), $desktopPath)
     } elseif ($IsLinux) {
         $desktopPath = Join-Path $tempRoot 'OmniRoute.AppImage'
         [IO.File]::Copy('/bin/true', $desktopPath)
@@ -519,7 +524,7 @@ server.listen(port, host);
 
     $entryPointPath = (Resolve-Path (Join-Path $PSScriptRoot '../scripts/omniroute-session.ps1')).Path
     $escapedEntryPoint = $entryPointPath.Replace("'", "''")
-    $escapedPwsh = (Get-Command pwsh).Source.Replace("'", "''")
+    $escapedPwsh = $currentPwsh.Replace("'", "''")
 
     # Fonte canonica dei tipi di adapter: la ValidateSet del parametro -Adapter
     # nell'entry point. Derivarla, invece di ricopiarla in ogni asserzione, e' cio'
