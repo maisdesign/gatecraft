@@ -314,6 +314,11 @@ server.listen(port, host);
     Assert-Equal $duplicateCatalog.ModelIds[0] 'first' 'Deduplication must preserve first-seen order.'
     $onlyDuplicatesCatalog = Test-GatecraftOmniRouteEndpoint -Request { param($Uri, $Timeout) [pscustomobject]@{ data = @([pscustomobject]@{ id = 'same' }, [pscustomobject]@{ id = 'same' }) } }
     Assert-Equal $onlyDuplicatesCatalog.ModelIds.Count 1 'A catalog whose every entry repeats one ID still offers exactly one usable model.'
+    # Out of sort order and differing only by case: a sorting dedup (Sort-Object -Unique) or a
+    # case-insensitive one would both fail here, while ordinal first-seen dedup keeps z, A, a.
+    $orderCatalog = Test-GatecraftOmniRouteEndpoint -Request { param($Uri, $Timeout) [pscustomobject]@{ data = @([pscustomobject]@{ id = 'z' }, [pscustomobject]@{ id = 'A' }, [pscustomobject]@{ id = 'z' }, [pscustomobject]@{ id = 'a' }) } }
+    Assert-Equal $orderCatalog.ProbeState 'ready' 'A catalog with a repeated ID among distinct ones must stay ready.'
+    Assert-Equal (@($orderCatalog.ModelIds) -join ',') 'z,A,a' 'Deduplication must be ordinal (case-sensitive) and keep first-seen order, not sort.'
     $unreachable = Test-GatecraftOmniRouteEndpoint -Request { param($Uri, $Timeout) throw [System.Net.Http.HttpRequestException]::new('offline') }
     Assert-Equal $unreachable.ProbeState 'unreachable' 'Transport failures must remain distinct from invalid catalogs.'
 
