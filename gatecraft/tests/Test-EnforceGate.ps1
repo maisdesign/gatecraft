@@ -321,6 +321,28 @@ $realPushManualOnlyResult = Invoke-EnforceGateProcess -Arguments @('check-push',
 Assert-Equal $realPushManualOnlyResult.ExitCode 77 'A real subprocess under manual-only policy must exit 77.'
 Assert-True ($realPushManualOnlyResult.Error -match 'code=push-manual-only') 'A real subprocess under manual-only policy must name push-manual-only.'
 
+# --- A missing required argument must be answered with a verdict line, never with a PowerShell exception ---
+# (gatecraft-cie, lived: `check-push --repository-root <repo>` without --target died on a strict-mode
+# property error instead of printing ENFORCE_GATE_FAILED code=argument-target-required.)
+$missingArgumentCases = @(
+    @{ Command = 'check-push'; Code = 'argument-target-required' },
+    @{ Command = 'check-merge'; Code = 'argument-bead-id-or-receipt-file-required' },
+    @{ Command = 'check-close'; Code = 'argument-bead-id-or-receipt-file-required' }
+)
+foreach ($case in $missingArgumentCases) {
+    $missingArgumentResult = Invoke-EnforceGateProcess -Arguments @($case.Command, '--repository-root', $noLockRepo)
+    Assert-Equal $missingArgumentResult.ExitCode 64 "$($case.Command) without its required argument must exit 64."
+    Assert-True ($missingArgumentResult.Error -match "ENFORCE_GATE_FAILED code=$($case.Code)") "$($case.Command) without its required argument must print the verdict line for $($case.Code)."
+    Assert-True ($missingArgumentResult.Error -match 'detail="') "$($case.Command) without its required argument must say which argument is missing."
+    Assert-True ($missingArgumentResult.Error -notmatch 'Exception|PropertyNotFound') "$($case.Command) without its required argument must not surface a PowerShell exception."
+}
+
+# The same three results, in process: every result object the dispatcher can receive carries Detail.
+foreach ($missingArgumentObject in @((Invoke-CheckPush -RepositoryRoot $noLockRepo -Target ''), (Invoke-CheckMerge -RepositoryRoot $noLockRepo), (Invoke-CheckClose -RepositoryRoot $noLockRepo))) {
+    Assert-True (-not $missingArgumentObject.Ok) 'A missing required argument must fail.'
+    Assert-True ($null -ne $missingArgumentObject.PSObject.Properties['Detail'] -and [string]$missingArgumentObject.Detail) "The result for $($missingArgumentObject.Code) must carry a non-empty Detail."
+}
+
 # --- --receipt-file must be rejected end-to-end (real subprocess) without GATECRAFT_ENFORCE_GATE_TEST_CONTROLS=1 ---
 # Uses check-close (no local-guard precondition) so this isolates the
 # receipt-file gate itself, rather than tripping the lock check first --

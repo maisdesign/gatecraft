@@ -235,7 +235,7 @@ function Invoke-CheckMerge {
     # never the silent default of omitting a flag.
     param([string] $RepositoryRoot, [string] $BeadId, [string] $ReceiptFile, [switch] $LowRiskNoReviewRequired, [string] $ArtifactSha)
 
-    if (-not $BeadId -and -not $ReceiptFile) { return [pscustomobject]@{ Ok = $false; Code = 'argument-bead-id-or-receipt-file-required' } }
+    if (-not $BeadId -and -not $ReceiptFile) { return [pscustomobject]@{ Ok = $false; Code = 'argument-bead-id-or-receipt-file-required'; Detail = 'Pass --bead-id <id> (or, under test controls only, --receipt-file <path>).' } }
     if (-not $LowRiskNoReviewRequired -and -not $ArtifactSha) { return [pscustomobject]@{ Ok = $false; Code = 'argument-artifact-sha-required'; Detail = 'Review is required by default; pass --artifact-sha to bind it to the exact merge candidate, or explicitly opt out with --low-risk-no-review-required.' } }
     if ($ArtifactSha -and $ArtifactSha -cnotmatch '^[0-9A-F]{64}$') { return [pscustomobject]@{ Ok = $false; Code = 'argument-artifact-sha-malformed'; Detail = '--artifact-sha must be exactly 64 uppercase hexadecimal characters.' } }
 
@@ -445,7 +445,7 @@ function Invoke-CheckCloseAttestation {
 function Invoke-CheckClose {
     param([string] $RepositoryRoot, [string] $BeadId, [string] $ReceiptFile, [string] $BaselineId)
 
-    if (-not $BeadId -and -not $ReceiptFile) { return [pscustomobject]@{ Ok = $false; Code = 'argument-bead-id-or-receipt-file-required' } }
+    if (-not $BeadId -and -not $ReceiptFile) { return [pscustomobject]@{ Ok = $false; Code = 'argument-bead-id-or-receipt-file-required'; Detail = 'Pass --bead-id <id> (or, under test controls only, --receipt-file <path>).' } }
 
     $linesResult = Get-ReceiptLinesForCheck -BeadId $BeadId -ReceiptFile $ReceiptFile -RepositoryRoot $RepositoryRoot
     if (-not $linesResult.Ok) { return $linesResult }
@@ -503,7 +503,7 @@ function Invoke-CheckClose {
 function Invoke-CheckPush {
     param([string] $RepositoryRoot, [string] $Target)
 
-    if (-not $Target) { return [pscustomobject]@{ Ok = $false; Code = 'argument-target-required' } }
+    if (-not $Target) { return [pscustomobject]@{ Ok = $false; Code = 'argument-target-required'; Detail = 'Pass --target <branch>, the branch being pushed.' } }
 
     $policyPath = Join-Path (Join-Path $RepositoryRoot '.beads') 'gatecraft-push-policy.json'
     if (-not (Test-Path -LiteralPath $policyPath -PathType Leaf)) {
@@ -580,5 +580,8 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
     }
 
-    Complete-EnforceGate -Code $result.Code -Detail $result.Detail
+    # A result without Detail must still end in a verdict line: under strict mode, reading a missing
+    # property throws, and the caller would see a PowerShell exception instead of the refusal.
+    $resultDetail = if ($result.PSObject.Properties['Detail']) { [string]$result.Detail } else { '' }
+    Complete-EnforceGate -Code $result.Code -Detail $resultDetail
 }
